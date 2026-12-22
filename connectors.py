@@ -21,7 +21,8 @@ import csv
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
@@ -43,7 +44,7 @@ class ConnectorResult:
     integrity_hash: str = ""
     error: Optional[str] = None
     metadata: dict = field(default_factory=dict)
-    downloaded_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    downloaded_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
 
 
 # ── Base Connector ────────────────────────────────────────────────────────────
@@ -67,7 +68,18 @@ class BaseConnector(ABC):
             try:
                 response = self._client.get(url, params=params, headers=headers)
                 if response.status_code == 429:
-                    retry_after = int(response.headers.get("Retry-After", 2 ** attempt))
+                    raw_ra = response.headers.get("Retry-After")
+                    retry_after = 2 ** attempt
+                    if raw_ra:
+                        try:
+                            retry_after = int(raw_ra)
+                        except ValueError:
+                            try:
+                                dt = parsedate_to_datetime(raw_ra)
+                                retry_after = max(1, int((dt - datetime.now(timezone.utc)).total_seconds()))
+                            except Exception:
+                                retry_after = 2 ** attempt
+                    retry_after = min(max(1, retry_after), 30)
                     logger.warning("Rate limited by %s. Waiting %ds.", url, retry_after)
                     time.sleep(retry_after)
                     continue
@@ -231,71 +243,6 @@ class GitHubConnector(BaseConnector):
         elif self.dataset_slug == "programming-language-rankings":
             return self._fetch_languages()
         return self._fetch_search("stars:>1000", "stars", 100)
-
-    def normalize(self, records: list[dict]) -> list[dict]:
-        if self.dataset_slug == "programming-language-rankings":
-            return records
-        normalised = []
-        for rec in records:
-            normalised.append({
-                "repo_id": str(rec.get("id")),
-                "name": rec.get("name"),
-                "full_name": rec.get("full_name"),
-                "description": (rec.get("description") or "")[:200],
-                "language": rec.get("language") or "Unknown",
-                "stars": rec.get("stargazers_count", 0),
-                "forks": rec.get("forks_count", 0),
-                "url": rec.get("html_url")
-            })
-        return normalised
-
-    def _fetch_search(self, query: str, sort: str, limit: int) -> list[dict]:
-        records = []
-        per_page = 100
-        pages = max(1, limit // per_page)
-        for page in range(1, pages + 1):
-            try:
-                resp = self._get(
-                    f"{self.BASE_URL}/search/repositories",
-                    params={"q": query, "sort": sort, "per_page": per_page, "page": page},
-                    headers=self._headers,
-                )
-                if resp.status_code != 200:
-                    break
-                items = resp.json().get("items", [])
-                records.extend(items)
-                if len(items) < per_page:
-                    break
-                time.sleep(0.5)
-            except Exception:
-                break
-        return records
-
-    def _fetch_languages(self) -> list[dict]:
-        langs = ["Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust", "Ruby", "PHP"]
-        records = []
-        for rank, lang in enumerate(langs, 1):
-            try:
-                resp = self._get(
-                    f"{self.BASE_URL}/search/repositories",
-                    params={"q": f"language:{lang}"},
-                    headers=self._headers,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    records.append({
-                        "language": lang,
-                        "rank": rank,
-                        "github_repos": data.get("total_count", 0),
-                        "year_month": datetime.utcnow().strftime("%Y-%m"),
-                        "stackoverflow_questions": 0,
-                        "job_postings": 0,
-                        "rank_change": 0
-                    })
-                time.sleep(0.5)
-            except Exception:
-                pass
-        return records
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         if not records:
@@ -471,10 +418,13 @@ class HuggingFaceConnector(BaseConnector):
         for rec in records:
             parts = rec.get("id", "/").split("/", 1)
             author = parts[0] if len(parts) == 2 else ""
+            card_data = rec.get("cardData") or {}
+            task_cats = card_data.get("task_categories") or []
+            task_val = rec.get("pipeline_tag") or (task_cats[0] if isinstance(task_cats, list) and task_cats else "") or ""
             normalised.append({
                 "model_id": rec.get("id", ""),
                 "author": author,
-                "task": (rec.get("pipeline_tag") or rec.get("cardData", {}).get("task_categories", [""])[0] if rec.get("cardData") else "") or "",
+                "task": task_val,
                 "framework": next((t for t in rec.get("tags", []) if t in ("pytorch", "tensorflow", "jax", "onnx")), "unknown"),
                 "downloads_last_month": rec.get("downloads", 0),
                 "likes": rec.get("likes", 0),
@@ -889,7 +839,7 @@ class GeoNamesConnector(BaseConnector):
                     try:
                         utc_std = float(parts[2])
                         utc_dst = float(parts[3])
-                    except:
+                    except (ValueError, TypeError):
                         utc_std, utc_dst = 0.0, 0.0
                     
                     normalised.append({
@@ -969,51 +919,13 @@ class WorldBankConnector(BaseConnector):
         ]
 
 
-# ── WHO Connector ─────────────────────────────────────────────────────────────
-
-class WHOConnector(BaseConnector):
-    """Fetches data from the WHO Global Health Observatory API."""
-
-    name = "who"
-    BASE_URL = "https://ghoapi.azureedge.net/api"
-
-    def __init__(self, indicator: str = "WHOSIS_000001", config: Optional[dict] = None):
-        super().__init__(config)
-        self.indicator = indicator
-
-    def download(self) -> list[dict]:
-        resp = self._get(f"{self.BASE_URL}/{self.indicator}")
-        resp.raise_for_status()
-        return resp.json().get("value", [])
-
-    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if r.get("NumericValue") is not None]
-        return valid, []
-
-    def normalize(self, records: list[dict]) -> list[dict]:
-        return [
-            {
-                "country_code": rec.get("SpatialDim", ""),
-                "year": rec.get("TimeDim"),
-                "sex": rec.get("Dim1", "BTSX"),
-                "value": rec.get("NumericValue"),
-                "indicator": self.indicator,
-                "low": rec.get("Low"),
-                "high": rec.get("High"),
-            }
-            for rec in records
-        ]
-
-
-# ── GeoNames Connector ────────────────────────────────────────────────────────
-
 from healthcare_connectors import WHOConnector, WorldBankHealthConnector, DiseaseShConnector, HFMedicalDatasetConnector, HospitalConnector, OurWorldInDataConnector
 from electronics_connectors import ArduinoLibrariesConnector, IoTDeviceConnector, RaspberryPiProjectsConnector, ElectronicComponentsConnector, SemiconductorMarketConnector
 from sports_connectors import FifaRankingsConnector, OlympicHistoryConnector, IplStatsConnector, NbaStatsConnector, AthleticsRecordsConnector
 
 CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
     "who": WHOConnector,
-    "worldbank": WorldBankHealthConnector,
+    "worldbank-health": WorldBankHealthConnector,
     "disease-sh": DiseaseShConnector,
     "hf-medical": HFMedicalDatasetConnector,
     "hospitals": HospitalConnector,

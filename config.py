@@ -3,9 +3,12 @@ OmniCore — Configuration
 All settings are loaded from environment variables.
 Never hardcode secrets, API keys, or deployment URLs.
 """
-import os
 from typing import Optional
-from pydantic_settings import BaseSettings
+from pydantic import model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+DEFAULT_JWT_SECRET = "change-me-in-production-minimum-256-bit-random-secret"
 
 
 class Settings(BaseSettings):
@@ -14,20 +17,31 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     ENVIRONMENT: str = "development"
     DEBUG: bool = False
+    PUBLIC_BASE_URL: str = "https://omnicoreapi.onrender.com"
+    DISABLE_DOCS_IN_PROD: bool = True
+    DISABLE_SCHEDULER: bool = False
 
     # ── Security & JWT ────────────────────────────────────────────────────────
-    JWT_SECRET: str = "change-me-in-production-minimum-256-bit-random-secret"
+    JWT_SECRET: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "omnicore"
+    JWT_AUDIENCE: str = "omnicore-api"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    MAX_BODY_SIZE_BYTES: int = 1_048_576  # 1 MB
+    TRUSTED_PROXIES: str = "127.0.0.1"
 
     # ── Database ──────────────────────────────────────────────────────────────
     DATABASE_PATH: str = "./data/database/omnicore.db"
     # Set DATABASE_URL to override SQLite (e.g. postgresql://user:pass@host/db)
     DATABASE_URL: Optional[str] = None
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_RECYCLE: int = 300
 
     # ── Dataset Storage & Cache ───────────────────────────────────────────────
     DATASET_STORAGE_PATH: str = "./data/cache"
+    CACHE_MAX_BYTES: int = 524_288_000  # 500 MB
 
     # ── AI Provider — OpenRouter ──────────────────────────────────────────────
     OPENROUTER_API_KEY: Optional[str] = None
@@ -40,9 +54,11 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: str = "http://localhost:3000"
 
     # ── Rate Limiting ─────────────────────────────────────────────────────────
-    RATE_LIMIT_AUTH: str = "5/15minutes"
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_AUTH: str = "5 per 15 minutes"
     RATE_LIMIT_API: str = "200/minute"
     RATE_LIMIT_BUILDPILOT: str = "20/minute"
+    RATE_LIMIT_CONSOLE: str = "30/minute"
 
     # ── Sync Engine ───────────────────────────────────────────────────────────
     SYNC_INTERVAL_HOURS: int = 24
@@ -51,6 +67,21 @@ class Settings(BaseSettings):
     HF_TOKEN: Optional[str] = None
     HF_ORG_NAME: str = "omnicore-data"
     HF_SPACE_URL: Optional[str] = None
+
+    # ── Validation ────────────────────────────────────────────────────────────
+    @model_validator(mode="after")
+    def validate_production_security(self):
+        if self.ENVIRONMENT.lower() == "production":
+            if (
+                not self.JWT_SECRET
+                or self.JWT_SECRET == DEFAULT_JWT_SECRET
+                or self.JWT_SECRET.startswith("change-me")
+                or len(self.JWT_SECRET) < 32
+            ):
+                raise ValueError(
+                    "JWT_SECRET must be set to a strong secret (>= 32 chars) in production."
+                )
+        return self
 
     # ── Properties ───────────────────────────────────────────────────────────
     @property
@@ -67,13 +98,18 @@ class Settings(BaseSettings):
         return origins
 
     @property
+    def trusted_proxies_list(self) -> list[str]:
+        return [p.strip() for p in self.TRUSTED_PROXIES.split(",") if p.strip()]
+
+    @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT.lower() == "production"
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
-        extra = "ignore"
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=True,
+        extra="ignore",
+    )
 
 
 settings = Settings()

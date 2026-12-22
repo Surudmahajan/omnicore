@@ -23,16 +23,15 @@ class SportsConnector(BaseConnector):
         logger.info(f"Downloading {self.name} from {self.source_url}")
         
         try:
-            if self.source_url.endswith('.csv'):
-                # Download and parse CSV directly using pandas
-                df = pd.read_csv(self.source_url, on_bad_lines='skip', engine='python')
-                # Convert to records, replace NaNs with None
-                df = df.where(pd.notnull(df), None)
-                data = df.to_dict('records')
-            else:
-                with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-                    response = client.get(self.source_url)
-                    response.raise_for_status()
+            with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+                response = client.get(self.source_url)
+                response.raise_for_status()
+                if self.source_url.endswith('.csv'):
+                    import io
+                    df = pd.read_csv(io.StringIO(response.text), on_bad_lines='skip', engine='python')
+                    df = df.astype(object).where(pd.notnull(df), None)
+                    data = df.to_dict('records')
+                else:
                     data = response.json()
         except Exception as e:
             logger.error(f"Failed to download {self.name} from API: {e}.")

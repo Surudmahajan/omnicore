@@ -23,16 +23,24 @@ def _get_engine():
     db_url = settings.database_url
 
     if db_url.startswith("sqlite"):
-        # Ensure the data directory exists for SQLite
-        db_path = settings.DATABASE_PATH
-        os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
-
-        engine = create_engine(
-            db_url,
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-            echo=settings.DEBUG,
-        )
+        # Ensure the data directory exists for file-backed SQLite
+        if ":memory:" not in db_url:
+            db_path = settings.DATABASE_PATH
+            parent = os.path.dirname(db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            engine = create_engine(
+                db_url,
+                connect_args={"check_same_thread": False, "timeout": 30},
+                echo=settings.DEBUG,
+            )
+        else:
+            engine = create_engine(
+                db_url,
+                connect_args={"check_same_thread": False},
+                poolclass=StaticPool,
+                echo=settings.DEBUG,
+            )
 
         # Enable WAL mode and foreign keys for SQLite
         @event.listens_for(engine, "connect")
@@ -46,7 +54,14 @@ def _get_engine():
         return engine
 
     # PostgreSQL / other databases
-    return create_engine(db_url, echo=settings.DEBUG, pool_pre_ping=True)
+    return create_engine(
+        db_url,
+        echo=settings.DEBUG,
+        pool_pre_ping=True,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_recycle=settings.DB_POOL_RECYCLE,
+    )
 
 
 engine = _get_engine()

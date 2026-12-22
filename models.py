@@ -5,10 +5,10 @@ Schema is SQLite-first but PostgreSQL-compatible.
 """
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey,
+    BigInteger, Boolean, Column, DateTime, Float, ForeignKey,
     Integer, String, Text,
 )
 from sqlalchemy.orm import relationship
@@ -20,6 +20,18 @@ def _uuid() -> str:
     return str(uuid.uuid4())
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.isoformat() + "Z"
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 # ── Users ─────────────────────────────────────────────────────────────────────
 
 class User(Base):
@@ -29,10 +41,14 @@ class User(Base):
     email = Column(String(255), unique=True, nullable=False, index=True)
     username = Column(String(100), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
+    role = Column(String(20), default="user", nullable=False, index=True)
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    last_login = Column(DateTime, nullable=True)
+    token_version = Column(Integer, default=0, nullable=False)
+    failed_login_count = Column(Integer, default=0, nullable=False)
+    locked_until = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    last_login = Column(DateTime(timezone=True), nullable=True)
 
     api_keys = relationship("APIKey", back_populates="user", cascade="all, delete-orphan")
     saved_datasets = relationship("SavedDataset", back_populates="user", cascade="all, delete-orphan")
@@ -47,12 +63,13 @@ class RefreshToken(Base):
     __tablename__ = "refresh_tokens"
 
     id = Column(String(36), primary_key=True, default=_uuid)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=False)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    family_id = Column(String(36), nullable=False, index=True, default=_uuid)
     token_hash = Column(String(64), unique=True, nullable=False, index=True)
-    expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
     revoked = Column(Boolean, default=False, nullable=False)
-    revoked_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
 
     user = relationship("User", back_populates="refresh_tokens")
 
@@ -63,17 +80,26 @@ class APIKey(Base):
     __tablename__ = "api_keys"
 
     id = Column(String(36), primary_key=True, default=_uuid)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=False)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
     key_hash = Column(String(64), unique=True, nullable=False)
     key_prefix = Column(String(16), nullable=False)   # First 12 chars — shown in UI
     name = Column(String(100), nullable=False, default="Default Key")
+    scopes = Column(Text, nullable=False, default='["datasets:read"]')
     is_active = Column(Boolean, default=True, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    last_used = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    last_used = Column(DateTime(timezone=True), nullable=True)
     usage_count = Column(Integer, default=0, nullable=False)
 
     user = relationship("User", back_populates="api_keys")
     usage_stats = relationship("UsageStat", back_populates="api_key", cascade="all, delete-orphan")
+
+    @property
+    def scopes_list(self) -> list[str]:
+        try:
+            return json.loads(self.scopes) if self.scopes else ["datasets:read"]
+        except Exception:
+            return ["datasets:read"]
 
 
 # ── Datasets ──────────────────────────────────────────────────────────────────
@@ -97,18 +123,18 @@ class Dataset(Base):
     source_url = Column(String(500), nullable=False)
     connector = Column(String(100), nullable=False)
     license = Column(String(100), nullable=False)
-    downloaded_date = Column(DateTime, nullable=True)
+    downloaded_date = Column(DateTime(timezone=True), nullable=True)
 
     # Versioning & Sync
     version = Column(String(20), nullable=False, default="1.0.0")
-    last_sync = Column(DateTime, nullable=True)
-    next_sync = Column(DateTime, nullable=True)
+    last_sync = Column(DateTime(timezone=True), nullable=True)
+    next_sync = Column(DateTime(timezone=True), nullable=True)
     sync_frequency = Column(String(20), nullable=False, default="weekly")  # daily/weekly/monthly/manual
 
     # Data characteristics
     record_count = Column(Integer, nullable=True)
     columns_count = Column(Integer, nullable=True)
-    file_size_bytes = Column(Integer, nullable=True)
+    file_size_bytes = Column(BigInteger, nullable=True)
     file_format = Column(String(20), nullable=False, default="parquet")
     schema_info = Column(Text, nullable=True)     # JSON: {fields: [{name, type, description}]}
     statistics = Column(Text, nullable=True)      # JSON: {min, max, mean, null_pct, etc.}
@@ -124,8 +150,8 @@ class Dataset(Base):
 
     # Meta
     is_active = Column(Boolean, default=True, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
 
     versions = relationship("DatasetVersion", back_populates="dataset", cascade="all, delete-orphan")
     sync_logs = relationship("SyncLog", back_populates="dataset", cascade="all, delete-orphan")
@@ -168,10 +194,10 @@ class Dataset(Base):
             "processing_status": self.processing_status,
             "popularity": self.popularity,
             "sync_frequency": self.sync_frequency,
-            "last_sync": self.last_sync.isoformat() + "Z" if self.last_sync else None,
-            "next_sync": self.next_sync.isoformat() + "Z" if self.next_sync else None,
-            "created_at": self.created_at.isoformat() + "Z",
-            "updated_at": self.updated_at.isoformat() + "Z",
+            "last_sync": _iso_utc(self.last_sync),
+            "next_sync": _iso_utc(self.next_sync),
+            "created_at": _iso_utc(self.created_at),
+            "updated_at": _iso_utc(self.updated_at),
         }
         if include_provenance:
             d["provenance"] = {
@@ -179,7 +205,7 @@ class Dataset(Base):
                 "source_url": self.source_url,
                 "connector": self.connector,
                 "license": self.license,
-                "downloaded_date": self.downloaded_date.isoformat() + "Z" if self.downloaded_date else None,
+                "downloaded_date": _iso_utc(self.downloaded_date),
                 "integrity_hash": self.integrity_hash,
             }
             d["schema"] = self.schema_dict
@@ -201,7 +227,7 @@ class DatasetVersion(Base):
     integrity_hash = Column(String(64), nullable=True)
     changelog = Column(Text, nullable=True)
     is_current = Column(Boolean, default=True, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     dataset = relationship("Dataset", back_populates="versions")
 
@@ -213,8 +239,8 @@ class SyncLog(Base):
 
     id = Column(String(36), primary_key=True, default=_uuid)
     dataset_id = Column(String(36), ForeignKey("datasets.id"), nullable=False)
-    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    completed_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
     status = Column(String(20), nullable=False, default="running")  # running / success / failed
     records_before = Column(Integer, nullable=True)
     records_after = Column(Integer, nullable=True)
@@ -231,7 +257,7 @@ class SavedDataset(Base):
     id = Column(String(36), primary_key=True, default=_uuid)
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False)
     dataset_id = Column(String(36), ForeignKey("datasets.id"), nullable=False)
-    saved_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    saved_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     user = relationship("User", back_populates="saved_datasets")
     dataset = relationship("Dataset", back_populates="saved_by")
@@ -243,13 +269,13 @@ class UsageStat(Base):
     __tablename__ = "usage_stats"
 
     id = Column(String(36), primary_key=True, default=_uuid)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=True)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=True, index=True)
     api_key_id = Column(String(36), ForeignKey("api_keys.id"), nullable=True)
     endpoint = Column(String(200), nullable=False)
-    dataset_id = Column(String(36), nullable=True)
+    dataset_id = Column(String(36), ForeignKey("datasets.id"), nullable=True, index=True)
     response_time_ms = Column(Integer, nullable=True)
     status_code = Column(Integer, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False, index=True)
 
     user = relationship("User", back_populates="usage_stats")
     api_key = relationship("APIKey", back_populates="usage_stats")
@@ -264,6 +290,21 @@ class SearchHistory(Base):
     user_id = Column(String(36), ForeignKey("users.id"), nullable=True)
     query = Column(String(500), nullable=False)
     results_count = Column(Integer, nullable=False, default=0)
-    searched_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    searched_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     user = relationship("User", back_populates="search_history")
+
+
+# ── Audit Events (Append-Only Security Log) ───────────────────────────────────
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    actor_id = Column(String(36), nullable=True, index=True)
+    actor_ip = Column(String(64), nullable=True)
+    action = Column(String(100), nullable=False, index=True)
+    target_type = Column(String(50), nullable=True)
+    target_id = Column(String(100), nullable=True)
+    detail = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False, index=True)

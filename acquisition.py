@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from connectors import ConnectorResult, get_connector
 from database import db_session
 from models import Dataset, DatasetVersion, SyncLog
+from utils import utcnow
 
 logger = logging.getLogger("omnicore.acquisition")
 
@@ -176,7 +177,7 @@ class AcquisitionPipeline:
             # Create sync log entry
             sync_log = SyncLog(
                 dataset_id=dataset.id,
-                started_at=datetime.utcnow(),
+                started_at=utcnow(),
                 status="running",
                 records_before=dataset.record_count,
             )
@@ -234,19 +235,48 @@ class AcquisitionPipeline:
 
             if result.success and result.record_count > 0:
                 new_version = _increment_version(dataset.version)
-
-                # Deactivate previous current version
-                db.query(DatasetVersion).filter_by(
-                    dataset_id=dataset.id, is_current=True
-                ).update({"is_current": False})
-                
-                # Create DataFrame for Parquet conversion
                 import pandas as pd
                 df = pd.DataFrame(result.records)
                 file_size = int(df.memory_usage(deep=True).sum())
                 columns_count = len(df.columns)
+                cat = dataset.category
+                ds_dict_base = dataset.to_dict(include_provenance=True)
+                ds_dict_base["version"] = new_version
+                ds_dict_base["record_count"] = result.record_count
+                ds_dict_base["columns_count"] = columns_count
+                ds_dict_base["file_size_bytes"] = file_size
+                ds_dict_base["quality_score"] = result.quality_score
+                ds_dict_base["provenance"]["integrity_hash"] = result.integrity_hash
+            else:
+                df = None
+                cat = None
+                new_version = None
+                ds_dict_base = None
 
-                # Update dataset metadata
+        # Perform network HF upload outside DB transaction so locks aren't held
+        if result.success and result.record_count > 0 and df is not None:
+            from hf_storage import hf_storage
+            hf_storage.upload_dataset(df, cat, slug, ds_dict_base, new_version)
+            registry = hf_storage.get_registry()
+            updated = False
+            for i, entry in enumerate(registry):
+                if entry.get("slug") == slug:
+                    registry[i] = ds_dict_base
+                    updated = True
+                    break
+            if not updated:
+                registry.append(ds_dict_base)
+            hf_storage.update_registry(registry)
+
+        with db_session() as db:
+            dataset = db.query(Dataset).filter_by(slug=slug).first()
+            sync_log = db.query(SyncLog).filter_by(id=sync_log_id).first()
+
+            if result.success and result.record_count > 0 and df is not None:
+                db.query(DatasetVersion).filter_by(
+                    dataset_id=dataset.id, is_current=True
+                ).update({"is_current": False})
+
                 dataset.version = new_version
                 dataset.record_count = result.record_count
                 dataset.columns_count = columns_count
@@ -256,27 +286,9 @@ class AcquisitionPipeline:
                 dataset.statistics = json.dumps(result.statistics)
                 dataset.quality_score = result.quality_score
                 dataset.integrity_hash = result.integrity_hash
-                dataset.last_sync = datetime.utcnow()
+                dataset.last_sync = utcnow()
                 dataset.processing_status = "ready"
-                
-                # Convert to Parquet, Upload to HF & Update Registry
-                from hf_storage import hf_storage
-                ds_dict = dataset.to_dict(include_provenance=True)
-                
-                hf_storage.upload_dataset(df, dataset.category, slug, ds_dict, new_version)
-                
-                registry = hf_storage.get_registry()
-                updated = False
-                for i, entry in enumerate(registry):
-                    if entry.get("slug") == slug:
-                        registry[i] = ds_dict
-                        updated = True
-                        break
-                if not updated:
-                    registry.append(ds_dict)
-                hf_storage.update_registry(registry)
 
-                # Create new version record
                 version = DatasetVersion(
                     dataset_id=dataset.id,
                     version=new_version,
@@ -291,21 +303,20 @@ class AcquisitionPipeline:
                 if sync_log:
                     sync_log.status = "success"
                     sync_log.records_after = result.record_count
-                    sync_log.completed_at = datetime.utcnow()
+                    sync_log.completed_at = utcnow()
             elif result.success and result.record_count == 0:
-                # Connector returned no records (e.g. manual connector)
-                dataset.last_sync = datetime.utcnow()
+                dataset.last_sync = utcnow()
                 dataset.processing_status = "ready"
                 if sync_log:
                     sync_log.status = "success"
                     sync_log.records_after = dataset.record_count
-                    sync_log.completed_at = datetime.utcnow()
+                    sync_log.completed_at = utcnow()
             else:
                 dataset.processing_status = "error"
                 if sync_log:
                     sync_log.status = "failed"
                     sync_log.error_message = result.error
-                    sync_log.completed_at = datetime.utcnow()
+                    sync_log.completed_at = utcnow()
 
     def _mark_failed(self, sync_log_id: str, error: str) -> None:
         try:
@@ -314,13 +325,13 @@ class AcquisitionPipeline:
                 if sl:
                     sl.status = "failed"
                     sl.error_message = error[:2000]
-                    sl.completed_at = datetime.utcnow()
+                    sl.completed_at = utcnow()
 
                 dataset = db.query(Dataset).filter_by(slug=self.dataset_slug).first()
                 if dataset:
                     dataset.processing_status = "error"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to mark sync %s as failed: %s", sync_log_id, exc)
 
 
 def run_acquisition(dataset_slug: str) -> bool:

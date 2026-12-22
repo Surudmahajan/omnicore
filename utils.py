@@ -7,10 +7,24 @@ import time
 import hashlib
 import secrets
 import string
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import HTTPException, status
+
+
+def utcnow() -> datetime:
+    """Return timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalize naive datetimes (e.g. from SQLite) to UTC-aware."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 # ── API Response Builder ──────────────────────────────────────────────────────
@@ -75,7 +89,7 @@ USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
 def validate_email(email: str) -> str:
     """Validate and normalise an email address."""
     email = email.strip().lower()
-    if not EMAIL_REGEX.match(email):
+    if len(email) > 254 or not EMAIL_REGEX.match(email):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Invalid email address.",
@@ -96,10 +110,14 @@ def validate_username(username: str) -> str:
 
 def validate_password(password: str) -> None:
     """
-    Enforce password complexity rules.
-    Minimum 8 characters, at least one uppercase, one lowercase,
-    one digit, and one special character.
+    Enforce password bounds and complexity rules.
+    8-128 characters, uppercase, lowercase, digit, and special character.
     """
+    if len(password) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must not exceed 128 characters.",
+        )
     if len(password) < 8:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -189,4 +207,4 @@ def format_bytes(num_bytes: Optional[int]) -> str:
 
 def utcnow_iso() -> str:
     """Return current UTC time as an ISO-8601 string."""
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

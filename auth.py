@@ -1,104 +1,134 @@
 """
-OmniCore — Authentication
-JWT-based authentication with Argon2id password hashing.
-Includes routes, middleware, and token management.
-
-Architecture is designed for future SuperTokens migration:
-  - Auth logic is isolated to this module
-  - Token validation is middleware-injectable
-  - No auth state leaks into business logic
+OmniCore — Authentication & Authorization
+PyJWT-based session authentication with Argon2id password hashing,
+scoped API keys, refresh-token rotation + reuse detection, RBAC,
+progressive lockout, and append-only audit logging.
 """
 import hashlib
-from datetime import datetime, timedelta
+import json
+import secrets
+import uuid
+from datetime import timedelta
 from typing import Optional
 
+import jwt
+from jwt.exceptions import InvalidTokenError
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from config import settings
 from database import get_db
-from models import APIKey, RefreshToken, User
+from models import APIKey, AuditEvent, RefreshToken, User, _iso_utc
+from rate_limit import get_client_ip, limiter
 from utils import (
     Timer,
+    ensure_utc,
     generate_api_key,
     success_response,
+    utcnow,
     validate_email,
     validate_password,
     validate_username,
 )
 
-# ── Password Hashing ──────────────────────────────────────────────────────────
-# Prefer Argon2id; fall back to bcrypt if argon2-cffi is unavailable.
+# ── Password Hashing (Argon2id only) ──────────────────────────────────────────
 
-try:
-    from argon2 import PasswordHasher
-    from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHashError
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
-    _ph = PasswordHasher(
-        time_cost=2,
-        memory_cost=65536,  # 64 MB
-        parallelism=2,
-        hash_len=32,
-        salt_len=16,
+_ph = PasswordHasher(
+    time_cost=2,
+    memory_cost=65536,  # 64 MB
+    parallelism=2,
+    hash_len=32,
+    salt_len=16,
+)
+
+
+def hash_password(plain: str) -> str:
+    return _ph.hash(plain)
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    try:
+        return _ph.verify(hashed, plain)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
+
+
+# Pre-computed dummy hash to equalize timing when login email does not exist
+_DUMMY_HASH = _ph.hash("OmniCore-Dummy-Timing-Guard-!234")
+
+
+# ── Audit Helper ──────────────────────────────────────────────────────────────
+
+def record_audit_event(
+    db: Session,
+    action: str,
+    actor_id: Optional[str] = None,
+    actor_ip: Optional[str] = None,
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+    detail: Optional[str] = None,
+) -> None:
+    db.add(
+        AuditEvent(
+            actor_id=actor_id,
+            actor_ip=actor_ip,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            detail=detail,
+        )
     )
 
-    def hash_password(plain: str) -> str:
-        return _ph.hash(plain)
 
-    def verify_password(plain: str, hashed: str) -> bool:
-        try:
-            return _ph.verify(hashed, plain)
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
-            return False
-
-    PASSWORD_BACKEND = "argon2id"
-
-except ImportError:
-    import bcrypt
-
-    def hash_password(plain: str) -> str:  # type: ignore[misc]
-        return bcrypt.hashpw(plain.encode(), bcrypt.gensalt(rounds=12)).decode()
-
-    def verify_password(plain: str, hashed: str) -> bool:  # type: ignore[misc]
-        try:
-            return bcrypt.checkpw(plain.encode(), hashed.encode())
-        except Exception:
-            return False
-
-    PASSWORD_BACKEND = "bcrypt"
-
-
-# ── JWT Helpers ───────────────────────────────────────────────────────────────
+# ── JWT & Refresh Token Helpers ───────────────────────────────────────────────
 
 def _create_token(data: dict, expires_delta: timedelta) -> str:
-    payload = data.copy()
-    payload["exp"] = datetime.utcnow() + expires_delta
-    payload["iat"] = datetime.utcnow()
+    now = utcnow()
+    payload = {
+        **data,
+        "iss": settings.JWT_ISSUER,
+        "aud": settings.JWT_AUDIENCE,
+        "iat": now,
+        "nbf": now,
+        "exp": now + expires_delta,
+        "jti": str(uuid.uuid4()),
+    }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
-def create_access_token(user_id: str, email: str) -> str:
+def create_access_token(user: User) -> str:
     return _create_token(
-        {"sub": user_id, "email": email, "type": "access"},
+        {
+            "sub": user.id,
+            "email": user.email,
+            "role": user.role,
+            "tv": user.token_version,
+            "type": "access",
+        },
         timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
     )
 
 
-def create_refresh_token(user_id: str) -> str:
-    return _create_token(
-        {"sub": user_id, "type": "refresh"},
-        timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
-    )
+def create_opaque_refresh_token() -> str:
+    return secrets.token_urlsafe(48)
 
 
 def decode_token(token: str) -> dict:
     """Decode and validate a JWT. Raises HTTPException on failure."""
     try:
-        return jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
-    except JWTError:
+        return jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            issuer=settings.JWT_ISSUER,
+            audience=settings.JWT_AUDIENCE,
+        )
+    except InvalidTokenError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token.",
@@ -106,22 +136,76 @@ def decode_token(token: str) -> dict:
         )
 
 
-def _hash_refresh_token(raw: str) -> str:
+def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-# ── Bearer Security Scheme ────────────────────────────────────────────────────
+# ── Bearer Security Dependencies ──────────────────────────────────────────────
 
 _bearer = HTTPBearer(auto_error=False)
 
 
-def get_current_user(
+def _authenticate_jwt(token: str, db: Session) -> User:
+    payload = decode_token(token)
+    if payload.get("type") != "access":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token required.",
+        )
+    user = db.query(User).filter_by(id=payload.get("sub"), is_active=True).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found.",
+        )
+    if payload.get("tv") != user.token_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been invalidated.",
+        )
+    return user
+
+
+def _authenticate_api_key(token: str, db: Session, required_scope: str = "datasets:read") -> User:
+    key_hash = _hash_token(token)
+    api_key = db.query(APIKey).filter_by(key_hash=key_hash, is_active=True).first()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid API key.",
+        )
+    if api_key.expires_at and ensure_utc(api_key.expires_at) < utcnow():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API key has expired.",
+        )
+    if required_scope and required_scope not in api_key.scopes_list:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API key lacks required scope.",
+        )
+
+    user = db.query(User).filter_by(id=api_key.user_id, is_active=True).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account is inactive.",
+        )
+
+    db.query(APIKey).filter_by(id=api_key.id).update(
+        {APIKey.usage_count: APIKey.usage_count + 1, APIKey.last_used: utcnow()}
+    )
+    db.commit()
+    return user
+
+
+def get_current_session_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> User:
     """
-    FastAPI dependency — resolves the authenticated user from a Bearer JWT.
-    Works with both JWT access tokens AND raw OmniCore API keys.
+    JWT-only dependency for account, key management, and privileged routes.
+    API keys are rejected here.
     """
     if not credentials:
         raise HTTPException(
@@ -129,77 +213,86 @@ def get_current_user(
             detail="Authentication required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if credentials.credentials.startswith("omni_"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session JWT required for this operation.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return _authenticate_jwt(credentials.credentials, db)
 
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    db: Session = Depends(get_db),
+) -> User:
+    """
+    FastAPI dependency — resolves user from either a JWT access token
+    or a scoped OmniCore API key (omni_*).
+    """
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     token = credentials.credentials
-
-    # Try API key first (starts with "omni_")
     if token.startswith("omni_"):
-        key_hash = hashlib.sha256(token.encode()).hexdigest()
-        api_key = db.query(APIKey).filter_by(key_hash=key_hash, is_active=True).first()
-        if not api_key:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid API key.",
-            )
-        api_key.last_used = datetime.utcnow()
-        api_key.usage_count += 1
-        db.commit()
-        user = db.query(User).filter_by(id=api_key.user_id, is_active=True).first()
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User account is inactive.",
-            )
-        return user
-
-    # Fall back to JWT
-    payload = decode_token(token)
-    if payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access token required.",
-        )
-    user = db.query(User).filter_by(id=payload["sub"], is_active=True).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found.",
-        )
-    return user
+        return _authenticate_api_key(token, db, required_scope="datasets:read")
+    return _authenticate_jwt(token, db)
 
 
 def get_current_user_optional(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
-    """Like get_current_user but returns None instead of raising for unauthenticated requests."""
+    """
+    Returns None when no Authorization header is sent.
+    If credentials ARE provided, they must be valid (invalid/expired tokens raise 401).
+    """
     if not credentials:
         return None
-    try:
-        return get_current_user(credentials, db)
-    except HTTPException:
-        return None
+    return get_current_user(credentials, db)
+
+
+def require_role(*roles: str):
+    """RBAC dependency — enforces JWT session auth and role membership."""
+    def _dep(current_user: User = Depends(get_current_session_user)) -> User:
+        if current_user.role not in roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions.",
+            )
+        return current_user
+
+    return _dep
 
 
 # ── Pydantic Schemas ──────────────────────────────────────────────────────────
 
 class RegisterRequest(BaseModel):
-    email: str
-    username: str
-    password: str
+    email: str = Field(..., max_length=254)
+    username: str = Field(..., max_length=32)
+    password: str = Field(..., max_length=128)
 
 
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(..., max_length=254)
+    password: str = Field(..., max_length=128)
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str = Field(..., min_length=10, max_length=512)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., max_length=128)
+    new_password: str = Field(..., max_length=128)
 
 
 class CreateAPIKeyRequest(BaseModel):
-    name: str = "Default Key"
+    name: str = Field("Default Key", min_length=1, max_length=100)
+    expires_in_days: Optional[int] = Field(90, ge=1, le=365)
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
@@ -208,53 +301,65 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 @router.post("/register")
-def register(body: RegisterRequest, db: Session = Depends(get_db)):
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def register(request: Request, body: RegisterRequest, db: Session = Depends(get_db)):
     """Register a new developer account."""
     with Timer() as t:
         email = validate_email(body.email)
         username = validate_username(body.username)
         validate_password(body.password)
 
-        if db.query(User).filter_by(email=email).first():
+        # Generic message avoids enumerating whether email or username already exists
+        email_taken = db.query(User.id).filter_by(email=email).first() is not None
+        user_taken = db.query(User.id).filter_by(username=username).first() is not None
+        if email_taken or user_taken:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email already exists.",
-            )
-        if db.query(User).filter_by(username=username).first():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Username is already taken.",
+                detail="Unable to register with the provided details.",
             )
 
         user = User(
             email=email,
             username=username,
             password_hash=hash_password(body.password),
+            role="user",
         )
         db.add(user)
         db.flush()
 
-        # Generate one universal API key on registration
+        # Generate one universal scoped API key on registration (single atomic transaction)
         raw_key, key_hash, key_prefix = generate_api_key()
         api_key = APIKey(
             user_id=user.id,
             key_hash=key_hash,
             key_prefix=key_prefix,
             name="Default Key",
+            scopes=json.dumps(["datasets:read"]),
+            expires_at=utcnow() + timedelta(days=90),
         )
         db.add(api_key)
-        db.commit()
 
-        access_token = create_access_token(user.id, user.email)
-        refresh_raw = create_refresh_token(user.id)
-
+        refresh_raw = create_opaque_refresh_token()
         rt = RefreshToken(
             user_id=user.id,
-            token_hash=_hash_refresh_token(refresh_raw),
-            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+            family_id=str(uuid.uuid4()),
+            token_hash=_hash_token(refresh_raw),
+            expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
         )
         db.add(rt)
+
+        record_audit_event(
+            db,
+            action="auth.register",
+            actor_id=user.id,
+            actor_ip=get_client_ip(request),
+            target_type="user",
+            target_id=user.id,
+        )
         db.commit()
+        db.refresh(user)
+
+        access_token = create_access_token(user)
 
     return success_response(
         data={
@@ -262,14 +367,14 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
                 "id": user.id,
                 "email": user.email,
                 "username": user.username,
-                "created_at": user.created_at.isoformat() + "Z",
+                "role": user.role,
+                "created_at": _iso_utc(user.created_at),
             },
             "access_token": access_token,
             "refresh_token": refresh_raw,
             "token_type": "bearer",
             "api_key": raw_key,   # shown once — never stored in plaintext
             "api_key_prefix": key_prefix,
-            "password_backend": PASSWORD_BACKEND,
         },
         message="Account created successfully.",
         execution_time_ms=t.elapsed_ms,
@@ -277,31 +382,69 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/login")
-def login(body: LoginRequest, db: Session = Depends(get_db)):
-    """Authenticate with email and password, return JWT pair."""
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def login(request: Request, body: LoginRequest, db: Session = Depends(get_db)):
+    """Authenticate with email and password, return JWT access + opaque refresh token."""
     with Timer() as t:
         email = validate_email(body.email)
         user = db.query(User).filter_by(email=email, is_active=True).first()
+        client_ip = get_client_ip(request)
 
-        if not user or not verify_password(body.password, user.password_hash):
+        if not user:
+            # Equalize response timing with Argon2id verification
+            verify_password(body.password, _DUMMY_HASH)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password.",
             )
 
-        user.last_login = datetime.utcnow()
-        db.commit()
+        if user.locked_until and ensure_utc(user.locked_until) > utcnow():
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Account temporarily locked due to repeated failed attempts. Try again later.",
+            )
 
-        access_token = create_access_token(user.id, user.email)
-        refresh_raw = create_refresh_token(user.id)
+        if not verify_password(body.password, user.password_hash):
+            user.failed_login_count += 1
+            if user.failed_login_count >= 5:
+                user.locked_until = utcnow() + timedelta(minutes=15)
+            record_audit_event(
+                db,
+                action="auth.login_failed",
+                actor_id=user.id,
+                actor_ip=client_ip,
+                target_type="user",
+                target_id=user.id,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid email or password.",
+            )
 
+        user.failed_login_count = 0
+        user.locked_until = None
+        user.last_login = utcnow()
+
+        refresh_raw = create_opaque_refresh_token()
         rt = RefreshToken(
             user_id=user.id,
-            token_hash=_hash_refresh_token(refresh_raw),
-            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+            family_id=str(uuid.uuid4()),
+            token_hash=_hash_token(refresh_raw),
+            expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
         )
         db.add(rt)
+        record_audit_event(
+            db,
+            action="auth.login",
+            actor_id=user.id,
+            actor_ip=client_ip,
+            target_type="user",
+            target_id=user.id,
+        )
         db.commit()
+
+        access_token = create_access_token(user)
 
     return success_response(
         data={
@@ -309,7 +452,8 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
                 "id": user.id,
                 "email": user.email,
                 "username": user.username,
-                "last_login": user.last_login.isoformat() + "Z" if user.last_login else None,
+                "role": user.role,
+                "last_login": _iso_utc(user.last_login),
             },
             "access_token": access_token,
             "refresh_token": refresh_raw,
@@ -321,23 +465,37 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/refresh")
-def refresh_token(body: RefreshRequest, db: Session = Depends(get_db)):
-    """Exchange a valid refresh token for a new access token."""
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def refresh_token(request: Request, body: RefreshRequest, db: Session = Depends(get_db)):
+    """Exchange a valid refresh token for a rotated pair, with reuse detection."""
     with Timer() as t:
-        payload = decode_token(body.refresh_token)
-        if payload.get("type") != "refresh":
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Refresh token required.",
-            )
+        token_hash = _hash_token(body.refresh_token)
+        rt = db.query(RefreshToken).filter_by(token_hash=token_hash).first()
 
-        token_hash = _hash_refresh_token(body.refresh_token)
-        rt = db.query(RefreshToken).filter_by(token_hash=token_hash, revoked=False).first()
-
-        if not rt or rt.expires_at < datetime.utcnow():
+        if not rt or ensure_utc(rt.expires_at) < utcnow():
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Refresh token is invalid or expired.",
+            )
+
+        # Reuse detection: revoked refresh token presented again -> compromise!
+        if rt.revoked:
+            now = utcnow()
+            db.query(RefreshToken).filter_by(family_id=rt.family_id, revoked=False).update(
+                {RefreshToken.revoked: True, RefreshToken.revoked_at: now}
+            )
+            record_audit_event(
+                db,
+                action="auth.refresh_reuse_detected",
+                actor_id=rt.user_id,
+                actor_ip=get_client_ip(request),
+                target_type="refresh_family",
+                target_id=rt.family_id,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token has already been used. Session family revoked.",
             )
 
         user = db.query(User).filter_by(id=rt.user_id, is_active=True).first()
@@ -347,20 +505,21 @@ def refresh_token(body: RefreshRequest, db: Session = Depends(get_db)):
                 detail="User not found.",
             )
 
-        # Rotate refresh token
+        # Rotate refresh token within same family
         rt.revoked = True
-        rt.revoked_at = datetime.utcnow()
+        rt.revoked_at = utcnow()
 
-        new_refresh_raw = create_refresh_token(user.id)
+        new_refresh_raw = create_opaque_refresh_token()
         new_rt = RefreshToken(
             user_id=user.id,
-            token_hash=_hash_refresh_token(new_refresh_raw),
-            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+            family_id=rt.family_id,
+            token_hash=_hash_token(new_refresh_raw),
+            expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
         )
         db.add(new_rt)
         db.commit()
 
-        new_access = create_access_token(user.id, user.email)
+        new_access = create_access_token(user)
 
     return success_response(
         data={
@@ -376,24 +535,81 @@ def refresh_token(body: RefreshRequest, db: Session = Depends(get_db)):
 @router.post("/logout")
 def logout(
     body: RefreshRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_session_user),
     db: Session = Depends(get_db),
 ):
     """Revoke the provided refresh token."""
-    token_hash = _hash_refresh_token(body.refresh_token)
+    token_hash = _hash_token(body.refresh_token)
     rt = db.query(RefreshToken).filter_by(
         token_hash=token_hash, user_id=current_user.id, revoked=False
     ).first()
     if rt:
         rt.revoked = True
-        rt.revoked_at = datetime.utcnow()
+        rt.revoked_at = utcnow()
         db.commit()
     return success_response(message="Logged out successfully.")
 
 
+@router.post("/logout-all")
+def logout_all(
+    request: Request,
+    current_user: User = Depends(get_current_session_user),
+    db: Session = Depends(get_db),
+):
+    """Invalidate all active access & refresh tokens for the user."""
+    now = utcnow()
+    current_user.token_version += 1
+    db.query(RefreshToken).filter_by(user_id=current_user.id, revoked=False).update(
+        {RefreshToken.revoked: True, RefreshToken.revoked_at: now}
+    )
+    record_audit_event(
+        db,
+        action="auth.logout_all",
+        actor_id=current_user.id,
+        actor_ip=get_client_ip(request),
+        target_type="user",
+        target_id=current_user.id,
+    )
+    db.commit()
+    return success_response(message="All sessions invalidated.")
+
+
+@router.post("/change-password")
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def change_password(
+    request: Request,
+    body: ChangePasswordRequest,
+    current_user: User = Depends(get_current_session_user),
+    db: Session = Depends(get_db),
+):
+    """Change password and revoke all existing sessions."""
+    if not verify_password(body.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect.",
+        )
+    validate_password(body.new_password)
+    now = utcnow()
+    current_user.password_hash = hash_password(body.new_password)
+    current_user.token_version += 1
+    db.query(RefreshToken).filter_by(user_id=current_user.id, revoked=False).update(
+        {RefreshToken.revoked: True, RefreshToken.revoked_at: now}
+    )
+    record_audit_event(
+        db,
+        action="auth.change_password",
+        actor_id=current_user.id,
+        actor_ip=get_client_ip(request),
+        target_type="user",
+        target_id=current_user.id,
+    )
+    db.commit()
+    return success_response(message="Password updated. Please sign in again.")
+
+
 @router.get("/me")
-def get_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Return the authenticated user's profile."""
+def get_me(current_user: User = Depends(get_current_session_user), db: Session = Depends(get_db)):
+    """Return the authenticated user's profile (JWT session only)."""
     api_keys = (
         db.query(APIKey)
         .filter_by(user_id=current_user.id, is_active=True)
@@ -405,17 +621,20 @@ def get_me(current_user: User = Depends(get_current_user), db: Session = Depends
             "id": current_user.id,
             "email": current_user.email,
             "username": current_user.username,
+            "role": current_user.role,
             "is_active": current_user.is_active,
-            "created_at": current_user.created_at.isoformat() + "Z",
-            "last_login": current_user.last_login.isoformat() + "Z" if current_user.last_login else None,
+            "created_at": _iso_utc(current_user.created_at),
+            "last_login": _iso_utc(current_user.last_login),
             "api_keys": [
                 {
                     "id": k.id,
                     "name": k.name,
                     "key_prefix": k.key_prefix,
+                    "scopes": k.scopes_list,
+                    "expires_at": _iso_utc(k.expires_at),
                     "usage_count": k.usage_count,
-                    "last_used": k.last_used.isoformat() + "Z" if k.last_used else None,
-                    "created_at": k.created_at.isoformat() + "Z",
+                    "last_used": _iso_utc(k.last_used),
+                    "created_at": _iso_utc(k.created_at),
                 }
                 for k in api_keys
             ],
@@ -426,11 +645,10 @@ def get_me(current_user: User = Depends(get_current_user), db: Session = Depends
 @router.post("/api-keys")
 def create_api_key(
     body: CreateAPIKeyRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_session_user),
     db: Session = Depends(get_db),
 ):
-    """Generate a new API key for the authenticated user."""
-    # Enforce a reasonable per-user limit
+    """Generate a new scoped API key (JWT session only)."""
     existing = db.query(APIKey).filter_by(user_id=current_user.id, is_active=True).count()
     if existing >= 5:
         raise HTTPException(
@@ -439,11 +657,14 @@ def create_api_key(
         )
 
     raw_key, key_hash, key_prefix = generate_api_key()
+    expires_at = utcnow() + timedelta(days=body.expires_in_days) if body.expires_in_days else None
     api_key = APIKey(
         user_id=current_user.id,
         key_hash=key_hash,
         key_prefix=key_prefix,
-        name=body.name[:100],
+        name=body.name.strip()[:100],
+        scopes=json.dumps(["datasets:read"]),
+        expires_at=expires_at,
     )
     db.add(api_key)
     db.commit()
@@ -454,7 +675,9 @@ def create_api_key(
             "name": api_key.name,
             "api_key": raw_key,         # shown once — never stored
             "key_prefix": key_prefix,
-            "created_at": api_key.created_at.isoformat() + "Z",
+            "scopes": api_key.scopes_list,
+            "expires_at": _iso_utc(api_key.expires_at),
+            "created_at": _iso_utc(api_key.created_at),
         },
         message="API key generated. Copy it now — it will not be shown again.",
     )
@@ -463,10 +686,10 @@ def create_api_key(
 @router.delete("/api-keys/{key_id}")
 def revoke_api_key(
     key_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_session_user),
     db: Session = Depends(get_db),
 ):
-    """Revoke (deactivate) an API key belonging to the current user."""
+    """Revoke (deactivate) an API key belonging to the current user (JWT session only)."""
     api_key = db.query(APIKey).filter_by(id=key_id, user_id=current_user.id).first()
     if not api_key:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found.")

@@ -1,7 +1,7 @@
 import logging
 import json
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from datetime import datetime, timezone
 
 from connectors import BaseConnector
 
@@ -38,14 +38,14 @@ class WHOConnector(BaseConnector):
                 "indicator": rec.get("IndicatorCode"),
                 "value": rec.get("NumericValue"),
                 "gender": rec.get("Dim1", "TOTAL"),
-                "last_updated": datetime.utcnow().isoformat()
+                "last_updated": datetime.now(timezone.utc).isoformat()
             })
         return normalised
 
 
 class WorldBankHealthConnector(BaseConnector):
     name = "worldbank"
-    BASE_URL = "http://api.worldbank.org/v2/country/all/indicator"
+    BASE_URL = "https://api.worldbank.org/v2/country/all/indicator"
 
     def __init__(self, config: Optional[dict] = None):
         super().__init__(config)

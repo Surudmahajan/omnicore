@@ -4,16 +4,21 @@ Contains the full curated catalog of 32 datasets across 5 domains,
 8 Solution Packs, all dataset routes, seeding logic, and data preview.
 """
 import json
-from datetime import datetime, timedelta
+import logging
+import re
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from auth import get_current_user, get_current_user_optional
+from config import settings
 from database import get_db
-from models import Dataset, DatasetVersion, SavedDataset, SearchHistory, User
-from utils import Timer, paginate, success_response
+from models import Dataset, DatasetVersion, SavedDataset, SearchHistory, UsageStat, User
+from rate_limit import limiter
+from utils import Timer, paginate, success_response, utcnow
+
+logger = logging.getLogger("omnicore.datasets")
 
 # ── Solution Packs ────────────────────────────────────────────────────────────
 
@@ -143,7 +148,7 @@ DATASET_CATALOG = [
         "quality_score": 9.2,
         "processing_status": "ready",
         "popularity": 942,
-        "endpoint": "/api/v1/data/github-trending-repos",
+        "endpoint": "/api/v1/datasets/github-trending-repos/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "id", "type": "integer", "description": "GitHub repository ID"},
@@ -193,7 +198,7 @@ DATASET_CATALOG = [
         "quality_score": 9.5,
         "processing_status": "ready",
         "popularity": 1870,
-        "endpoint": "/api/v1/data/arxiv-cs-papers",
+        "endpoint": "/api/v1/datasets/arxiv-cs-papers/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "paper_id", "type": "string", "description": "arXiv paper ID"},
@@ -237,7 +242,7 @@ DATASET_CATALOG = [
         "quality_score": 9.4,
         "processing_status": "ready",
         "popularity": 1540,
-        "endpoint": "/api/v1/data/papers-with-code",
+        "endpoint": "/api/v1/datasets/papers-with-code/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "paper_id", "type": "string", "description": "Paper identifier"},
@@ -276,7 +281,7 @@ DATASET_CATALOG = [
         "quality_score": 9.3,
         "processing_status": "ready",
         "popularity": 2340,
-        "endpoint": "/api/v1/data/huggingface-models",
+        "endpoint": "/api/v1/datasets/huggingface-models/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "model_id", "type": "string", "description": "Model ID on HuggingFace Hub"},
@@ -316,7 +321,7 @@ DATASET_CATALOG = [
         "quality_score": 8.7,
         "processing_status": "ready",
         "popularity": 780,
-        "endpoint": "/api/v1/data/programming-language-rankings",
+        "endpoint": "/api/v1/datasets/programming-language-rankings/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "rank", "type": "integer", "description": "Current rank"},
@@ -354,7 +359,7 @@ DATASET_CATALOG = [
         "quality_score": 9.6,
         "processing_status": "ready",
         "popularity": 1120,
-        "endpoint": "/api/v1/data/stackoverflow-survey",
+        "endpoint": "/api/v1/datasets/stackoverflow-survey/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "respondent_id", "type": "integer", "description": "Anonymised respondent ID"},
@@ -393,7 +398,7 @@ DATASET_CATALOG = [
         "quality_score": 9.8,
         "processing_status": "ready",
         "popularity": 1460,
-        "endpoint": "/api/v1/data/tensorflow-datasets",
+        "endpoint": "/api/v1/datasets/tensorflow-datasets/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "name", "type": "string", "description": "Dataset name in TFDS"},
@@ -432,7 +437,7 @@ DATASET_CATALOG = [
         "quality_score": 9.0,
         "processing_status": "ready",
         "popularity": 620,
-        "endpoint": "/api/v1/data/open-source-ai-frameworks",
+        "endpoint": "/api/v1/datasets/open-source-ai-frameworks/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "name", "type": "string", "description": "Framework name"},
@@ -471,7 +476,7 @@ DATASET_CATALOG = [
         "quality_score": 8.9,
         "processing_status": "ready",
         "popularity": 540,
-        "endpoint": "/api/v1/data/npm-top-packages",
+        "endpoint": "/api/v1/datasets/npm-top-packages/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "rank", "type": "integer", "description": "Weekly download rank"},
@@ -510,7 +515,7 @@ DATASET_CATALOG = [
         "quality_score": 9.1,
         "processing_status": "ready",
         "popularity": 410,
-        "endpoint": "/api/v1/data/docker-official-images",
+        "endpoint": "/api/v1/datasets/docker-official-images/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "name", "type": "string", "description": "Image name"},
@@ -550,7 +555,7 @@ DATASET_CATALOG = [
         "quality_score": 8.4,
         "processing_status": "ready",
         "popularity": 380,
-        "endpoint": "/api/v1/data/iot-device-catalog",
+        "endpoint": "/api/v1/datasets/iot-device-catalog/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "device_id", "type": "string", "description": "Unique device identifier"},
@@ -590,7 +595,7 @@ DATASET_CATALOG = [
         "quality_score": 9.0,
         "processing_status": "ready",
         "popularity": 290,
-        "endpoint": "/api/v1/data/arduino-libraries",
+        "endpoint": "/api/v1/datasets/arduino-libraries/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "name", "type": "string", "description": "Library name"},
@@ -629,7 +634,7 @@ DATASET_CATALOG = [
         "quality_score": 8.6,
         "processing_status": "ready",
         "popularity": 240,
-        "endpoint": "/api/v1/data/raspberry-pi-projects",
+        "endpoint": "/api/v1/datasets/raspberry-pi-projects/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "project_id", "type": "string", "description": "Project identifier"},
@@ -668,7 +673,7 @@ DATASET_CATALOG = [
         "quality_score": 8.2,
         "processing_status": "ready",
         "popularity": 310,
-        "endpoint": "/api/v1/data/electronic-components",
+        "endpoint": "/api/v1/datasets/electronic-components/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "part_number", "type": "string", "description": "Manufacturer part number"},
@@ -707,7 +712,7 @@ DATASET_CATALOG = [
         "quality_score": 9.3,
         "processing_status": "ready",
         "popularity": 270,
-        "endpoint": "/api/v1/data/semiconductor-market",
+        "endpoint": "/api/v1/datasets/semiconductor-market/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "country_code", "type": "string", "description": "ISO 3-letter country code"},
@@ -747,7 +752,7 @@ DATASET_CATALOG = [
         "quality_score": 9.7,
         "processing_status": "ready",
         "popularity": 1640,
-        "endpoint": "/api/v1/data/who-global-health",
+        "endpoint": "/api/v1/datasets/who-global-health/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "country_code", "type": "string", "description": "ISO 3-letter country code"},
@@ -787,7 +792,7 @@ DATASET_CATALOG = [
         "quality_score": 9.4,
         "processing_status": "ready",
         "popularity": 1280,
-        "endpoint": "/api/v1/data/us-hospitals",
+        "endpoint": "/api/v1/datasets/us-hospitals/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "hospital_id", "type": "string", "description": "CMS Provider ID"},
@@ -831,7 +836,7 @@ DATASET_CATALOG = [
         "quality_score": 9.5,
         "processing_status": "ready",
         "popularity": 920,
-        "endpoint": "/api/v1/data/cdc-disease-surveillance",
+        "endpoint": "/api/v1/datasets/cdc-disease-surveillance/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "week", "type": "string", "description": "MMWR week (YYYY-WW)"},
@@ -868,7 +873,7 @@ DATASET_CATALOG = [
         "quality_score": 9.6,
         "processing_status": "ready",
         "popularity": 1080,
-        "endpoint": "/api/v1/data/world-population-health",
+        "endpoint": "/api/v1/datasets/world-population-health/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "country_code", "type": "string", "description": "ISO 3-letter country code"},
@@ -907,7 +912,7 @@ DATASET_CATALOG = [
         "quality_score": 9.1,
         "processing_status": "ready",
         "popularity": 1740,
-        "endpoint": "/api/v1/data/medical-qa-dataset",
+        "endpoint": "/api/v1/datasets/medical-qa-dataset/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "id", "type": "integer", "description": "Record ID"},
@@ -943,7 +948,7 @@ DATASET_CATALOG = [
         "quality_score": 9.8,
         "processing_status": "ready",
         "popularity": 2180,
-        "endpoint": "/api/v1/data/covid19-global-stats",
+        "endpoint": "/api/v1/datasets/covid19-global-stats/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "date_reported", "type": "date", "description": "Reporting date"},
@@ -984,7 +989,7 @@ DATASET_CATALOG = [
         "quality_score": 9.9,
         "processing_status": "ready",
         "popularity": 2640,
-        "endpoint": "/api/v1/data/world-countries",
+        "endpoint": "/api/v1/datasets/world-countries/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "iso2", "type": "string", "description": "ISO 3166-1 alpha-2 code"},
@@ -1030,7 +1035,7 @@ DATASET_CATALOG = [
         "quality_score": 9.5,
         "processing_status": "ready",
         "popularity": 2820,
-        "endpoint": "/api/v1/data/world-cities",
+        "endpoint": "/api/v1/datasets/world-cities/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "geoname_id", "type": "integer", "description": "GeoNames ID"},
@@ -1072,7 +1077,7 @@ DATASET_CATALOG = [
         "quality_score": 9.4,
         "processing_status": "ready",
         "popularity": 1340,
-        "endpoint": "/api/v1/data/airport-codes",
+        "endpoint": "/api/v1/datasets/airport-codes/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "id", "type": "integer", "description": "OurAirports ID"},
@@ -1114,7 +1119,7 @@ DATASET_CATALOG = [
         "quality_score": 10.0,
         "processing_status": "ready",
         "popularity": 1910,
-        "endpoint": "/api/v1/data/country-iso-codes",
+        "endpoint": "/api/v1/datasets/country-iso-codes/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "iso_alpha2", "type": "string", "description": "ISO 3166-1 alpha-2 (2-letter code)"},
@@ -1153,7 +1158,7 @@ DATASET_CATALOG = [
         "quality_score": 10.0,
         "processing_status": "ready",
         "popularity": 840,
-        "endpoint": "/api/v1/data/world-timezones",
+        "endpoint": "/api/v1/datasets/world-timezones/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "timezone_id", "type": "string", "description": "IANA timezone identifier (e.g. America/New_York)"},
@@ -1191,7 +1196,7 @@ DATASET_CATALOG = [
         "quality_score": 9.2,
         "processing_status": "ready",
         "popularity": 610,
-        "endpoint": "/api/v1/data/world-boundaries",
+        "endpoint": "/api/v1/datasets/world-boundaries/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "geoname_id", "type": "integer", "description": "GeoNames ID"},
@@ -1231,7 +1236,7 @@ DATASET_CATALOG = [
         "quality_score": 9.3,
         "processing_status": "ready",
         "popularity": 1720,
-        "endpoint": "/api/v1/data/fifa-world-rankings",
+        "endpoint": "/api/v1/datasets/fifa-world-rankings/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "date", "type": "date", "description": "Ranking date (monthly snapshot)"},
@@ -1269,7 +1274,7 @@ DATASET_CATALOG = [
         "quality_score": 9.1,
         "processing_status": "ready",
         "popularity": 1480,
-        "endpoint": "/api/v1/data/olympic-games-history",
+        "endpoint": "/api/v1/datasets/olympic-games-history/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "games", "type": "string", "description": "Olympic Games edition (e.g. 2024 Summer Olympics)"},
@@ -1311,7 +1316,7 @@ DATASET_CATALOG = [
         "quality_score": 8.9,
         "processing_status": "ready",
         "popularity": 1920,
-        "endpoint": "/api/v1/data/ipl-cricket-statistics",
+        "endpoint": "/api/v1/datasets/ipl-cricket-statistics/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "match_id", "type": "integer", "description": "Unique match ID"},
@@ -1355,7 +1360,7 @@ DATASET_CATALOG = [
         "quality_score": 9.4,
         "processing_status": "ready",
         "popularity": 1380,
-        "endpoint": "/api/v1/data/nba-player-stats",
+        "endpoint": "/api/v1/datasets/nba-player-stats/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "player_id", "type": "integer", "description": "NBA Player ID"},
@@ -1398,7 +1403,7 @@ DATASET_CATALOG = [
         "quality_score": 9.9,
         "processing_status": "ready",
         "popularity": 680,
-        "endpoint": "/api/v1/data/world-athletics-records",
+        "endpoint": "/api/v1/datasets/world-athletics-records/data",
         "schema_info": json.dumps({
             "fields": [
                 {"name": "event", "type": "string", "description": "Athletics event name"},
@@ -1429,19 +1434,20 @@ def seed_datasets(db: Session) -> None:
     If the HF registry is empty (first boot), pushes the default catalog to HF.
     """
     from hf_storage import hf_storage
-    
+
     registry = hf_storage.get_registry()
     if not registry:
-        # Bootstrap HF Registry
-        import logging
-        logging.getLogger("omnicore").info("HF registry empty. Bootstrapping with default catalog...")
+        logger.info("HF registry empty. Bootstrapping with default catalog...")
         registry = DATASET_CATALOG
         hf_storage.update_registry(registry)
 
-    now = datetime.utcnow()
+    now = utcnow()
     seeded = 0
     for entry in registry:
-        ds = db.query(Dataset).filter_by(slug=entry["slug"]).first()
+        slug = entry.get("slug")
+        if not slug:
+            continue
+        ds = db.query(Dataset).filter_by(slug=slug).first()
         if ds:
             continue
 
@@ -1451,48 +1457,52 @@ def seed_datasets(db: Session) -> None:
             try:
                 schema_dict = json.loads(schema)
                 columns_count = len(schema_dict.get("fields", []))
-            except:
-                pass
+            except (json.JSONDecodeError, TypeError):
+                columns_count = 0
+
+        version_str = entry.get("version", "1.0.0")
+        record_count = entry.get("record_count", 0)
+        quality_score = entry.get("quality_score", 0.0)
+        integrity_hash = entry.get("integrity_hash") or None
 
         ds = Dataset(
-            slug=entry["slug"],
-            name=entry["name"],
-            description=entry["description"],
-            domain=entry["domain"],
-            category=entry["category"],
+            slug=slug,
+            name=entry.get("name", slug),
+            description=entry.get("description", ""),
+            domain=entry.get("domain", "General"),
+            category=entry.get("category", "General"),
             tags=entry.get("tags", "[]") if isinstance(entry.get("tags"), str) else json.dumps(entry.get("tags", [])),
             solution_packs=entry.get("solution_packs", "[]") if isinstance(entry.get("solution_packs"), str) else json.dumps(entry.get("solution_packs", [])),
             source=entry.get("source", "Unknown"),
             source_url=entry.get("source_url", ""),
             connector=entry.get("connector", "manual"),
             license=entry.get("license", "Unknown"),
-            version=entry.get("version", "1.0.0"),
+            version=version_str,
             sync_frequency=entry.get("sync_frequency", "weekly"),
-            record_count=entry.get("record_count", 0),
+            record_count=record_count,
             columns_count=columns_count,
             file_size_bytes=entry.get("file_size_bytes", 0),
             file_format=entry.get("file_format", "parquet"),
             schema_info=schema if isinstance(schema, str) else json.dumps(schema),
             statistics=entry.get("statistics", "{}") if isinstance(entry.get("statistics"), str) else json.dumps(entry.get("statistics", {})),
-            quality_score=entry.get("quality_score", 0.0),
+            quality_score=quality_score,
             processing_status=entry.get("processing_status", "ready"),
             popularity=entry.get("popularity", 0),
-            endpoint=entry.get("endpoint", f"/api/v1/data/{entry['slug']}"),
-            last_sync=now - timedelta(days=1),
-            next_sync=now + timedelta(days=7),
-            downloaded_date=now - timedelta(days=30),
-            integrity_hash="sha256:" + entry["slug"].replace("-", "")[:56].ljust(56, "0"),
+            endpoint=f"/api/v1/datasets/{slug}/data",
+            last_sync=None,
+            next_sync=now,
+            downloaded_date=None,
+            integrity_hash=integrity_hash,
         )
         db.add(ds)
         db.flush()
 
-        # Create initial version record
         version = DatasetVersion(
             dataset_id=ds.id,
-            version=entry["version"],
-            record_count=entry["record_count"],
-            quality_score=entry["quality_score"],
-            integrity_hash=ds.integrity_hash,
+            version=version_str,
+            record_count=record_count,
+            quality_score=quality_score,
+            integrity_hash=integrity_hash,
             changelog="Initial dataset registration",
             is_current=True,
         )
@@ -1618,8 +1628,9 @@ def get_dataset(
         if not ds:
             raise HTTPException(status_code=404, detail="Dataset not found.")
 
-        ds.popularity += 1
+        db.query(Dataset).filter_by(id=ds.id).update({Dataset.popularity: Dataset.popularity + 1})
         db.commit()
+        db.refresh(ds)
 
         saved = False
         if current_user:
@@ -1634,7 +1645,9 @@ def get_dataset(
 
 
 @router.get("/datasets/{slug}/data")
+@limiter.limit(settings.RATE_LIMIT_API)
 def get_dataset_data(
+    request: Request,
     slug: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
@@ -1644,48 +1657,55 @@ def get_dataset_data(
     """
     Retrieve paginated dataset records.
     Requires authentication (API key or JWT).
-    For V1 returns curated sample rows; the sync engine populates full data.
     """
     with Timer() as t:
         ds = db.query(Dataset).filter_by(slug=slug, is_active=True).first()
         if not ds:
             raise HTTPException(status_code=404, detail="Dataset not found.")
 
-        # Use HuggingFace Parquet cache
         from hf_storage import hf_storage
-        import pandas as pd
-        import math
+        import pyarrow.parquet as pq
 
         local_path = hf_storage.download_dataset(ds.category, ds.slug, ds.version)
         if not local_path:
             raise HTTPException(status_code=503, detail="Dataset temporarily unavailable from registry.")
 
         try:
-            # Load from Parquet
-            df = pd.read_parquet(local_path)
-            total = len(df)
-
+            pf = pq.ParquetFile(local_path)
+            total = pf.metadata.num_rows
             offset, limit = paginate(page, page_size)
-            paginated_df = df.iloc[offset : offset + limit]
 
-            # Convert to JSON string and back to dicts to handle Pandas data types safely
-            import json
-            paginated_json_str = paginated_df.to_json(orient="records", date_format="iso")
-            paginated = json.loads(paginated_json_str)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Error reading dataset cache: {str(e)}")
+            # Read only the row groups covering [offset, offset + limit)
+            rows_collected = []
+            seen = 0
+            for rg_idx in range(pf.num_row_groups):
+                rg_rows = pf.metadata.row_group(rg_idx).num_rows
+                if seen + rg_rows <= offset:
+                    seen += rg_rows
+                    continue
+                table = pf.read_row_group(rg_idx)
+                start_in_rg = max(0, offset - seen)
+                need = limit - len(rows_collected)
+                sliced = table.slice(start_in_rg, need).to_pandas()
+                paginated_json_str = sliced.to_json(orient="records", date_format="iso")
+                rows_collected.extend(json.loads(paginated_json_str))
+                seen += rg_rows
+                if len(rows_collected) >= limit:
+                    break
+            paginated = rows_collected
+        except Exception as exc:
+            logger.error("Error reading cached dataset %s: %s", slug, exc, exc_info=True)
+            raise HTTPException(status_code=500, detail="Error reading dataset cache.")
 
-        # Track usage
-        from models import UsageStat
-        stat = UsageStat(
-            user_id=current_user.id,
-            endpoint=f"/api/v1/datasets/{slug}/data",
-            dataset_id=ds.id,
-            response_time_ms=0,
-            status_code=200,
-        )
-        db.add(stat)
-        db.commit()
+    stat = UsageStat(
+        user_id=current_user.id,
+        endpoint=f"/api/v1/datasets/{slug}/data",
+        dataset_id=ds.id,
+        response_time_ms=t.elapsed_ms,
+        status_code=200,
+    )
+    db.add(stat)
+    db.commit()
 
     return success_response(
         data=paginated,
