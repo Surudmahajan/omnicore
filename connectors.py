@@ -319,7 +319,15 @@ class GitHubConnector(BaseConnector):
         if self.dataset_slug == "github-trending-repos":
             return self._fetch_search("stars:>5000", "stars", 200)
         elif self.dataset_slug == "open-source-ai-frameworks":
-            return self._fetch_search("topic:machine-learning OR topic:deep-learning stars:>500", "stars", 200)
+            seen: dict = {}
+            for q in ("topic:machine-learning stars:>500", "topic:deep-learning stars:>500"):
+                for item in self._fetch_search(q, "stars", 100):
+                    key = item.get("id") or item.get("full_name")
+                    if key is not None and key not in seen:
+                        seen[key] = item
+                time.sleep(0.4)
+            merged = sorted(seen.values(), key=lambda r: r.get("stargazers_count", 0), reverse=True)
+            return merged[:200]
         elif self.dataset_slug == "programming-language-rankings":
             return self._fetch_languages()
         return self._fetch_search("stars:>1000", "stars", 100)
