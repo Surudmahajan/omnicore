@@ -399,6 +399,12 @@ async def run_buildpilot(user_input: str, db: Session) -> dict:
         except Exception as exc:
             logger.warning("AI call failed, using fallback: %s", exc)
 
+    if settings.DESKTOP_MODE:
+        from desktop_bridge import proxy_buildpilot
+        cloud_bp = await proxy_buildpilot(user_input)
+        if cloud_bp:
+            return cloud_bp
+
     blueprint = _generate_fallback_blueprint(user_input, matched_datasets, solution_pack_id)
     blueprint["_source"] = "fallback"
     return blueprint

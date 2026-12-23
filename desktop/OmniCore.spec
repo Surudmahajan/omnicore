@@ -32,6 +32,8 @@ hiddenimports = [
     "sports_connectors",
     "ai_router",
     "admin",
+    "billing",
+    "desktop_bridge",
     "url_extractor",
     "mcp_server",
     "storage",

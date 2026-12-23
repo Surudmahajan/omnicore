@@ -309,6 +309,63 @@ def register(request: Request, body: RegisterRequest, db: Session = Depends(get_
         username = validate_username(body.username)
         validate_password(body.password)
 
+        cloud_reg_data = None
+        if settings.DESKTOP_MODE and settings.DESKTOP_REMOTE_API_URL:
+            from desktop_bridge import sync_cloud_user_to_local_db, try_cloud_auth
+            cloud_reg_data = try_cloud_auth("register", {"email": email, "username": username, "password": body.password})
+            if cloud_reg_data is not None:
+                user = sync_cloud_user_to_local_db(
+                    db,
+                    email=email,
+                    username=username,
+                    plain_password=body.password,
+                    cloud_user=cloud_reg_data.get("user"),
+                )
+                raw_key, key_hash, key_prefix = generate_api_key()
+                api_key = APIKey(
+                    user_id=user.id,
+                    key_hash=key_hash,
+                    key_prefix=key_prefix,
+                    name="Desktop Key",
+                    scopes=json.dumps(["datasets:read"]),
+                    expires_at=utcnow() + timedelta(days=90),
+                )
+                db.add(api_key)
+                refresh_raw = create_opaque_refresh_token()
+                db.add(
+                    RefreshToken(
+                        user_id=user.id,
+                        family_id=str(uuid.uuid4()),
+                        token_hash=_hash_token(refresh_raw),
+                        expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+                    )
+                )
+                db.commit()
+                db.refresh(user)
+                return success_response(
+                    data={
+                        "user": {
+                            "id": user.id,
+                            "email": user.email,
+                            "username": user.username,
+                            "role": user.role,
+                            "plan_tier": user.plan_tier,
+                            "is_test_user": user.is_test_user,
+                            "is_subscription_exempt": user.is_subscription_exempt,
+                            "created_at": _iso_utc(user.created_at),
+                        },
+                        "access_token": create_access_token(user),
+                        "refresh_token": refresh_raw,
+                        "token_type": "bearer",
+                        "api_key": raw_key,
+                        "api_key_prefix": key_prefix,
+                        "cloud_linked": True,
+                        "cloud_api_key": cloud_reg_data.get("api_key"),
+                    },
+                    message="Account created and linked to OmniCore Cloud.",
+                    execution_time_ms=t.elapsed_ms,
+                )
+
         # Generic message avoids enumerating whether email or username already exists
         email_taken = db.query(User.id).filter_by(email=email).first() is not None
         user_taken = db.query(User.id).filter_by(username=username).first() is not None
@@ -390,6 +447,19 @@ def login(request: Request, body: LoginRequest, db: Session = Depends(get_db)):
     """Authenticate with email and password, return JWT access + opaque refresh token."""
     with Timer() as t:
         email = validate_email(body.email)
+        if settings.DESKTOP_MODE and settings.DESKTOP_REMOTE_API_URL:
+            from desktop_bridge import sync_cloud_user_to_local_db, try_cloud_auth
+            cloud_login = try_cloud_auth("login", {"email": email, "password": body.password})
+            if cloud_login is not None:
+                c_user = cloud_login.get("user") or {}
+                sync_cloud_user_to_local_db(
+                    db,
+                    email=email,
+                    username=c_user.get("username") or email.split("@")[0],
+                    plain_password=body.password,
+                    cloud_user=c_user,
+                )
+
         user = db.query(User).filter_by(email=email, is_active=True).first()
         client_ip = get_client_ip(request)
 

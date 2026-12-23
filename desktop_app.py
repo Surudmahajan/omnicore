@@ -62,6 +62,7 @@ def configure_desktop_environment(app_dir: Path | None = None, port: int | None 
     os.environ["DATABASE_PATH"] = (target_dir / "database" / "omnicore_desktop.db").as_posix()
     os.environ.pop("DATABASE_URL", None)
     os.environ["DATASET_STORAGE_PATH"] = (target_dir / "cache").as_posix()
+    os.environ.setdefault("DESKTOP_REMOTE_API_URL", "https://omnicoreapi.onrender.com")
     os.environ["PUBLIC_BASE_URL"] = f"http://127.0.0.1:{chosen_port}"
     os.environ["FRONTEND_URL"] = f"http://127.0.0.1:{chosen_port}"
     os.environ["ALLOWED_ORIGINS"] = f"http://127.0.0.1:{chosen_port},http://localhost:{chosen_port}"
