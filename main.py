@@ -29,6 +29,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("omnicore")
+_START_MONOTONIC = time.monotonic()
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -239,6 +240,7 @@ def health():
         dataset_count = 0
         db_healthy = False
 
+    from storage import storage_manager
     return {
         "status": "healthy" if db_healthy else "degraded",
         "version": settings.APP_VERSION,
@@ -246,6 +248,8 @@ def health():
         "datasets": dataset_count,
         "desktop_mode": settings.DESKTOP_MODE,
         "cloud_connected": is_cloud_connected() if settings.DESKTOP_MODE else False,
+        "storage_configured": bool(storage_manager.ordered_providers()),
+        "uptime_s": round(time.monotonic() - _START_MONOTONIC, 1),
     }
 
 

@@ -30,6 +30,7 @@ hiddenimports = [
     "electronics_connectors",
     "economics_connectors",
     "sports_connectors",
+    "phase3_connectors",
     "ai_router",
     "admin",
     "billing",

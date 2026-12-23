@@ -257,6 +257,60 @@ async def proxy_buildpilot(prompt_input: str) -> Optional[dict]:
     return None
 
 
+def download_cloud_dataset_bundle(
+    slug: str,
+    version: str = "latest",
+    expected_hash: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Download a verified Parquet dataset bundle from DESKTOP_REMOTE_API_URL into local PC cache.
+    Enables private HF/Backblaze registries without shipping storage keys inside OmniCore.exe.
+    """
+    base = _remote_base()
+    sess = get_cloud_session()
+    token = sess.get("access_token")
+    if not base or not token:
+        return None
+
+    from storage import _matches_expected_hash, safe_segment
+
+    safe_slug = safe_segment(slug)
+    safe_ver = safe_segment(version)
+    cache_dir = Path(settings.DATASET_STORAGE_PATH or "./data/cache").resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = (cache_dir / f"{safe_slug}_{safe_ver}.parquet").resolve()
+    if not dest.is_relative_to(cache_dir):
+        return None
+
+    url = f"{base}/api/v1/datasets/{safe_slug}/bundle"
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code == 401 and sess.get("refresh_token"):
+                ref = client.post(f"{base}/api/v1/auth/refresh", json={"refresh_token": sess["refresh_token"]})
+                if ref.status_code == 200:
+                    ref_data = ref.json().get("data") or {}
+                    sess["access_token"] = ref_data.get("access_token")
+                    sess["refresh_token"] = ref_data.get("refresh_token")
+                    save_cloud_session(sess)
+                    resp = client.get(url, headers={"Authorization": f"Bearer {sess['access_token']}"})
+            if resp.status_code != 200 or not resp.content:
+                return None
+
+            tmp_dest = dest.with_suffix(".parquet.part")
+            tmp_dest.write_bytes(resp.content)
+            header_hash = resp.headers.get("x-omnicore-sha256") or expected_hash
+            if not _matches_expected_hash(tmp_dest, header_hash):
+                logger.warning("Cloud bundle SHA-256 mismatch for %s; rejecting.", slug)
+                tmp_dest.unlink(missing_ok=True)
+                return None
+            tmp_dest.replace(dest)
+            return str(dest)
+    except Exception as exc:
+        logger.info("Cloud bundle pull skipped for %s (%s); falling back locally.", slug, exc)
+        return None
+
+
 # ── Desktop Bridge API Endpoints ──────────────────────────────────────────────
 
 def _require_desktop_mode() -> str:

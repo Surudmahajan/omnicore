@@ -1182,6 +1182,14 @@ from sports_connectors import (  # noqa: E402
     OlympicHistoryConnector,
 )
 from economics_connectors import USTreasuryRatesConnector  # noqa: E402
+from phase3_connectors import (  # noqa: E402
+    CisaKevConnector,
+    EuropePmcConnector,
+    FrankfurterFxConnector,
+    OpenFdaRecallsConnector,
+    OpenMeteoWeatherConnector,
+    SpaceLaunchesConnector,
+)
 
 CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
     # Healthcare
@@ -1223,6 +1231,13 @@ CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
     "athletics-records": AthleticsRecordsConnector,
     # Economics & Finance
     "treasury-rates": USTreasuryRatesConnector,
+    "frankfurter-fx": FrankfurterFxConnector,
+    # Update 2 Phase 3 Scale-Up
+    "cisa-kev": CisaKevConnector,
+    "open-meteo": OpenMeteoWeatherConnector,
+    "space-launches": SpaceLaunchesConnector,
+    "openfda-recalls": OpenFdaRecallsConnector,
+    "europepmc": EuropePmcConnector,
 }
 
 
