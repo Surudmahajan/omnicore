@@ -43,10 +43,24 @@ class Settings(BaseSettings):
     DATASET_STORAGE_PATH: str = "./data/cache"
     CACHE_MAX_BYTES: int = 524_288_000  # 500 MB
 
-    # ── AI Provider — OpenRouter ──────────────────────────────────────────────
+    # ── AI Providers — Multi-Key Rotation & Failover (OpenRouter + NVIDIA NIM)
+    AI_PROVIDER_ORDER: str = "openrouter,nvidia"
     OPENROUTER_API_KEY: Optional[str] = None
+    OPENROUTER_API_KEYS: Optional[str] = None   # Comma-separated key rotation pool
     OPENROUTER_MODEL: str = "meta-llama/llama-3.3-70b-instruct"
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+
+    NVIDIA_API_KEY: Optional[str] = None
+    NVIDIA_API_KEYS: Optional[str] = None       # Comma-separated key rotation pool
+    NVIDIA_MODEL: str = "meta/llama-3.3-70b-instruct"
+    NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    AI_COOLDOWN_SECONDS: int = 300
+
+    # ── URL-to-API Extractor & Quotas ────────────────────────────────────────
+    EXTRACTOR_MAX_BYTES: int = 3_145_728        # 3 MB max fetch size
+    EXTRACTOR_TIMEOUT_SECONDS: float = 12.0
+    FREE_CUSTOM_API_LIMIT: int = 3
+    ADMIN_EMAILS: str = ""                      # Optional comma-separated bootstrap admin emails
 
     # ── CORS ──────────────────────────────────────────────────────────────────
     FRONTEND_URL: str = "http://localhost:3000"
@@ -59,6 +73,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_API: str = "200/minute"
     RATE_LIMIT_BUILDPILOT: str = "20/minute"
     RATE_LIMIT_CONSOLE: str = "30/minute"
+    RATE_LIMIT_EXTRACTOR: str = "10/minute"
+    RATE_LIMIT_MCP: str = "120/minute"
 
     # ── Sync Engine ───────────────────────────────────────────────────────────
     SYNC_INTERVAL_HOURS: int = 24

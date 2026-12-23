@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger, Boolean, Column, DateTime, Float, ForeignKey,
-    Integer, String, Text,
+    Index, Integer, String, Text, UniqueConstraint, text,
 )
 from sqlalchemy.orm import relationship
 
@@ -42,6 +42,8 @@ class User(Base):
     username = Column(String(100), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     role = Column(String(20), default="user", nullable=False, index=True)
+    plan_tier = Column(String(30), default="free", nullable=False)       # free / pro / enterprise / exempt
+    is_test_user = Column(Boolean, default=False, nullable=False)        # strictly 1 allowed via partial unique index
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
     token_version = Column(Integer, default=0, nullable=False)
@@ -55,6 +57,25 @@ class User(Base):
     usage_stats = relationship("UsageStat", back_populates="user", cascade="all, delete-orphan")
     search_history = relationship("SearchHistory", back_populates="user", cascade="all, delete-orphan")
     refresh_tokens = relationship("RefreshToken", back_populates="user", cascade="all, delete-orphan")
+    custom_datasets = relationship("CustomDataset", back_populates="user", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index(
+            "ix_users_single_test_user",
+            "is_test_user",
+            unique=True,
+            sqlite_where=text("is_test_user = 1"),
+            postgresql_where=text("is_test_user IS TRUE"),
+        ),
+    )
+
+    @property
+    def is_subscription_exempt(self) -> bool:
+        return bool(
+            self.is_test_user
+            or self.role == "admin"
+            or (self.plan_tier or "").lower() in ("pro", "enterprise", "exempt")
+        )
 
 
 # ── Refresh Tokens ────────────────────────────────────────────────────────────
@@ -316,3 +337,53 @@ class AuditEvent(Base):
     target_id = Column(String(100), nullable=True)
     detail = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False, index=True)
+
+
+# ── Custom URL-to-API Datasets (Tenant-Isolated) ──────────────────────────────
+
+class CustomDataset(Base):
+    __tablename__ = "custom_datasets"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    slug = Column(String(120), nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    source_url = Column(String(1000), nullable=False)
+    prompt = Column(Text, nullable=True)
+    extract_mode = Column(String(40), nullable=False, default="auto")  # auto/json/table/rss_atom/json_ld/css_ai
+    selector_spec = Column(Text, nullable=True)     # JSON CSS/field mapping rule
+    schema_info = Column(Text, nullable=True)       # JSON inferred columns
+    record_count = Column(Integer, nullable=False, default=0)
+    file_size_bytes = Column(BigInteger, nullable=False, default=0)
+    integrity_hash = Column(String(64), nullable=True)
+    mirror_backends = Column(Text, nullable=True)   # JSON dict of 2-way storage status
+    last_extracted_at = Column(DateTime(timezone=True), nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    user = relationship("User", back_populates="custom_datasets")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "slug", name="uq_custom_datasets_user_slug"),
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "slug": self.slug,
+            "name": self.name,
+            "source_url": self.source_url,
+            "prompt": self.prompt,
+            "extract_mode": self.extract_mode,
+            "selector_spec": json.loads(self.selector_spec) if self.selector_spec else None,
+            "schema": json.loads(self.schema_info) if self.schema_info else {"fields": []},
+            "record_count": self.record_count,
+            "file_size_bytes": self.file_size_bytes,
+            "integrity_hash": self.integrity_hash,
+            "storage_mirrors": json.loads(self.mirror_backends) if self.mirror_backends else {},
+            "endpoint": f"/api/v1/my-datasets/{self.slug}/data",
+            "last_extracted_at": _iso_utc(self.last_extracted_at),
+            "created_at": _iso_utc(self.created_at),
+            "updated_at": _iso_utc(self.updated_at),
+        }

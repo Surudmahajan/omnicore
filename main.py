@@ -56,10 +56,22 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error("Failed to initialize HF repository: %s", e)
 
-    # Seed dataset catalog
+    # Seed dataset catalog & optional bootstrap admin emails
     from datasets import seed_datasets
+    from models import User
     with db_session() as db:
         seed_datasets(db)
+        if settings.ADMIN_EMAILS:
+            admin_emails = [e.strip().lower() for e in settings.ADMIN_EMAILS.split(",") if e.strip()]
+            if admin_emails:
+                updated = (
+                    db.query(User)
+                    .filter(User.email.in_(admin_emails), User.role != "admin")
+                    .update({User.role: "admin"}, synchronize_session=False)
+                )
+                if updated:
+                    db.commit()
+                    logger.info("Promoted %d configured ADMIN_EMAILS account(s) to admin.", updated)
     with db_session() as db:
         count = db.query(Dataset).filter_by(is_active=True).count()
     logger.info("Dataset registry ready: %d datasets.", count)
@@ -188,6 +200,9 @@ from auth import router as auth_router
 from datasets import router as datasets_router
 from sync import router as sync_router
 from ai import router as ai_router, console_router, dashboard_router
+from admin import router as admin_router
+from url_extractor import router as extractor_router
+from mcp_server import mcp_config_router, mcp_http_router
 
 API_PREFIX = "/api/v1"
 
@@ -197,6 +212,10 @@ app.include_router(sync_router, prefix=API_PREFIX)
 app.include_router(ai_router, prefix=API_PREFIX)
 app.include_router(console_router, prefix=API_PREFIX)
 app.include_router(dashboard_router, prefix=API_PREFIX)
+app.include_router(admin_router, prefix=API_PREFIX)
+app.include_router(extractor_router, prefix=API_PREFIX)
+app.include_router(mcp_config_router, prefix=API_PREFIX)
+app.include_router(mcp_http_router)
 
 
 # ── Health & Info Endpoints ────────────────────────────────────────────────────
