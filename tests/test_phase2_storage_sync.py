@@ -310,3 +310,13 @@ def test_connector_normalizers_handle_real_shapes():
     norm_c = countries.normalize([{"cca2": "IN", "cca3": "IND", "name": {"common": "India"}, "capital": ["New Delhi"], "region": "Asia", "subregion": "Southern Asia", "_population": 1400000000, "latlng": [20.0, 77.0]}])
     assert norm_c[0]["iso2"] == "IN"
     assert norm_c[0]["population"] == 1400000000
+
+
+def test_integrity_hash_columns_fit_prefixed_sha256():
+    from models import CustomDataset, Dataset, DatasetVersion
+
+    sample = "sha256:" + ("a" * 64)
+    assert len(sample) == 71
+    for model in (Dataset, DatasetVersion, CustomDataset):
+        length = getattr(model.__table__.c.integrity_hash.type, "length", None)
+        assert length is not None and length >= len(sample)

@@ -162,7 +162,7 @@ class Dataset(Base):
 
     # Quality & Integrity
     quality_score = Column(Float, nullable=False, default=0.0)    # 0.0–10.0
-    integrity_hash = Column(String(64), nullable=True)             # SHA-256 of dataset file
+    integrity_hash = Column(String(128), nullable=True)             # SHA-256 of dataset file
     processing_status = Column(String(50), nullable=False, default="ready")
     mirror_backends = Column(Text, nullable=True)                  # JSON dict of mirror status per backend
     mirror_synced_at = Column(DateTime(timezone=True), nullable=True)
@@ -253,7 +253,7 @@ class DatasetVersion(Base):
     file_path = Column(String(500), nullable=True)
     record_count = Column(Integer, nullable=True)
     quality_score = Column(Float, nullable=True)
-    integrity_hash = Column(String(64), nullable=True)
+    integrity_hash = Column(String(128), nullable=True)
     changelog = Column(Text, nullable=True)
     is_current = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
@@ -355,7 +355,7 @@ class CustomDataset(Base):
     schema_info = Column(Text, nullable=True)       # JSON inferred columns
     record_count = Column(Integer, nullable=False, default=0)
     file_size_bytes = Column(BigInteger, nullable=False, default=0)
-    integrity_hash = Column(String(64), nullable=True)
+    integrity_hash = Column(String(128), nullable=True)
     mirror_backends = Column(Text, nullable=True)   # JSON dict of 2-way storage status
     last_extracted_at = Column(DateTime(timezone=True), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
