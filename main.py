@@ -201,6 +201,7 @@ from datasets import router as datasets_router
 from sync import router as sync_router
 from ai import router as ai_router, console_router, dashboard_router
 from admin import router as admin_router
+from billing import router as billing_router
 from url_extractor import router as extractor_router
 from mcp_server import mcp_config_router, mcp_http_router
 
@@ -213,6 +214,7 @@ app.include_router(ai_router, prefix=API_PREFIX)
 app.include_router(console_router, prefix=API_PREFIX)
 app.include_router(dashboard_router, prefix=API_PREFIX)
 app.include_router(admin_router, prefix=API_PREFIX)
+app.include_router(billing_router, prefix=API_PREFIX)
 app.include_router(extractor_router, prefix=API_PREFIX)
 app.include_router(mcp_config_router, prefix=API_PREFIX)
 app.include_router(mcp_http_router)

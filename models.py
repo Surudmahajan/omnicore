@@ -58,6 +58,8 @@ class User(Base):
     search_history = relationship("SearchHistory", back_populates="user", cascade="all, delete-orphan")
     refresh_tokens = relationship("RefreshToken", back_populates="user", cascade="all, delete-orphan")
     custom_datasets = relationship("CustomDataset", back_populates="user", cascade="all, delete-orphan")
+    usage_counters = relationship("UsageCounter", back_populates="user", cascade="all, delete-orphan")
+    subscription = relationship("Subscription", back_populates="user", uselist=False, cascade="all, delete-orphan")
 
     __table_args__ = (
         Index(
@@ -387,3 +389,52 @@ class CustomDataset(Base):
             "created_at": _iso_utc(self.created_at),
             "updated_at": _iso_utc(self.updated_at),
         }
+
+
+# ── Update 2: Usage Counters & Subscriptions ─────────────────────────────────
+
+class UsageCounter(Base):
+    __tablename__ = "usage_counters"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    metric = Column(String(40), nullable=False)       # api_calls / buildpilot_calls
+    period_key = Column(String(16), nullable=False)   # YYYY-MM or YYYY-MM-DD
+    count = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    user = relationship("User", back_populates="usage_counters")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "metric", "period_key", name="uq_usage_counters_user_metric_period"),
+    )
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, unique=True, index=True)
+    provider = Column(String(30), nullable=False, default="manual")
+    external_customer_id = Column(String(120), nullable=True)
+    external_subscription_id = Column(String(120), nullable=True, index=True)
+    plan_tier = Column(String(30), nullable=False, default="free")
+    status = Column(String(30), nullable=False, default="active")  # active / pending / past_due / cancelled / expired
+    current_period_end = Column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    user = relationship("User", back_populates="subscription")
+
+
+class BillingWebhookEvent(Base):
+    __tablename__ = "billing_webhook_events"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    provider = Column(String(30), nullable=False)
+    event_id = Column(String(160), nullable=False, unique=True, index=True)
+    event_type = Column(String(80), nullable=False)
+    user_id = Column(String(36), nullable=True)
+    status = Column(String(30), nullable=False, default="processed")
+    processed_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)

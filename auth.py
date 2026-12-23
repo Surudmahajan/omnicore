@@ -658,12 +658,8 @@ def create_api_key(
     db: Session = Depends(get_db),
 ):
     """Generate a new scoped API key (JWT session only)."""
-    existing = db.query(APIKey).filter_by(user_id=current_user.id, is_active=True).count()
-    if existing >= 5:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Maximum of 5 active API keys allowed. Revoke an existing key first.",
-        )
+    from billing import enforce_api_key_limit
+    enforce_api_key_limit(db, current_user)
 
     raw_key, key_hash, key_prefix = generate_api_key()
     expires_at = utcnow() + timedelta(days=body.expires_in_days) if body.expires_in_days else None

@@ -431,6 +431,9 @@ async def analyze(
             detail="Please describe what you are building (minimum 5 characters).",
         )
 
+    from billing import check_and_increment_usage
+    check_and_increment_usage(db, current_user, "buildpilot_calls")
+
     with Timer() as t:
         blueprint = await run_buildpilot(cleaned_input, db)
 
@@ -464,6 +467,9 @@ async def analyze_stream(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Please describe what you are building (minimum 5 characters).",
         )
+
+    from billing import check_and_increment_usage
+    check_and_increment_usage(db, current_user, "buildpilot_calls")
 
     async def _event_stream() -> AsyncIterator[str]:
         yield f"data: {json.dumps({'stage': 'matching', 'message': 'Matching curated schemas across 39 datasets...'})}\n\n"
@@ -694,6 +700,7 @@ def get_dashboard(
     db: Session = Depends(get_db),
 ):
     """Return full dashboard data for the authenticated session user."""
+    from billing import get_user_usage_summary
     with Timer() as t:
         api_keys = db.query(APIKey).filter_by(user_id=current_user.id, is_active=True).order_by(APIKey.created_at.desc()).all()
         total_saved = db.query(SavedDataset).filter_by(user_id=current_user.id).count()
@@ -703,6 +710,7 @@ def get_dashboard(
 
         total_api_calls = sum(k.usage_count for k in api_keys)
         total_datasets = db.query(Dataset).filter_by(is_active=True).count()
+        quota_summary = get_user_usage_summary(db, current_user)
 
     return success_response(
         data={
@@ -717,6 +725,7 @@ def get_dashboard(
                 "member_since": _iso_utc(current_user.created_at),
                 "last_login": _iso_utc(current_user.last_login),
             },
+            "quota": quota_summary,
             "stats": {
                 "total_api_calls": total_api_calls,
                 "active_api_keys": len(api_keys),

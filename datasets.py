@@ -1960,10 +1960,14 @@ def get_dataset_data(
     Retrieve paginated dataset records.
     Requires authentication (API key or JWT).
     """
+    from billing import check_and_increment_usage, enforce_page_size
+    enforce_page_size(current_user, page_size)
+
     with Timer() as t:
         ds = db.query(Dataset).filter_by(slug=slug, is_active=True).first()
         if not ds:
             raise HTTPException(status_code=404, detail="Dataset not found.")
+        check_and_increment_usage(db, current_user, "api_calls")
 
         from storage import storage_manager
         import pyarrow.parquet as pq

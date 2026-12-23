@@ -157,6 +157,9 @@ async def _execute_tool(name: str, args: dict, user: Optional[User], db: Session
         ds = db.query(Dataset).filter_by(slug=slug, is_active=True).first()
         if not ds:
             raise ValueError(f"Dataset '{slug}' not found.")
+        if user:
+            from billing import check_and_increment_usage
+            check_and_increment_usage(db, user, "api_calls")
         res = _read_parquet_page(ds.category, ds.slug, ds.version, ds.integrity_hash, page, page_size)
         if user:
             db.add(UsageStat(user_id=user.id, endpoint=f"mcp:omnicore_query_dataset/{slug}", dataset_id=ds.id, status_code=200))
@@ -170,6 +173,9 @@ async def _execute_tool(name: str, args: dict, user: Optional[User], db: Session
         idea = str(args.get("idea") or "").strip()
         if len(idea) < 5:
             raise ValueError("Provide a project idea with at least 5 characters.")
+        if user:
+            from billing import check_and_increment_usage
+            check_and_increment_usage(db, user, "buildpilot_calls")
         return await run_buildpilot(idea, db)
 
     if name == "omnicore_list_my_datasets":
@@ -187,6 +193,8 @@ async def _execute_tool(name: str, args: dict, user: Optional[User], db: Session
         ds = db.query(CustomDataset).filter_by(user_id=user.id, slug=slug, is_active=True).first()
         if not ds:
             raise ValueError(f"Custom dataset '{slug}' not found.")
+        from billing import check_and_increment_usage
+        check_and_increment_usage(db, user, "api_calls")
         return _read_parquet_page(f"custom_{user.id}", ds.slug, "latest", ds.integrity_hash, page, page_size)
 
     raise KeyError(f"Unknown tool: {name}")

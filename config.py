@@ -62,7 +62,21 @@ class Settings(BaseSettings):
     EXTRACTOR_MAX_BYTES: int = 3_145_728        # 3 MB max fetch size
     EXTRACTOR_TIMEOUT_SECONDS: float = 12.0
     FREE_CUSTOM_API_LIMIT: int = 3
+    FREE_MONTHLY_API_CALLS: int = 10_000
+    FREE_DAILY_BUILDPILOT_CALLS: int = 15
     ADMIN_EMAILS: str = ""                      # Optional comma-separated bootstrap admin emails
+
+    # ── Billing & Subscriptions (Razorpay / Stripe) ──────────────────────────
+    BILLING_PROVIDER: str = "razorpay"          # "razorpay" or "stripe"
+    STRIPE_SECRET_KEY: Optional[str] = None
+    STRIPE_WEBHOOK_SECRET: Optional[str] = None
+    STRIPE_PRICE_PRO: Optional[str] = None
+    STRIPE_PRICE_ENTERPRISE: Optional[str] = None
+    RAZORPAY_KEY_ID: Optional[str] = None
+    RAZORPAY_KEY_SECRET: Optional[str] = None
+    RAZORPAY_WEBHOOK_SECRET: Optional[str] = None
+    RAZORPAY_PLAN_PRO: Optional[str] = None
+    RAZORPAY_PLAN_ENTERPRISE: Optional[str] = None
 
     # ── CORS ──────────────────────────────────────────────────────────────────
     FRONTEND_URL: str = "http://localhost:3000"

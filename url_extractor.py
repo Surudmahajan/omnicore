@@ -623,13 +623,9 @@ async def publish_url_dataset(
     """Extract, store as Parquet via 2-way StorageProvider, and publish a tenant-isolated API."""
     slug = _slugify(body.slug or body.name)
     existing = db.query(CustomDataset).filter_by(user_id=current_user.id, slug=slug, is_active=True).first()
-    if not existing and not current_user.is_subscription_exempt:
-        active_count = db.query(CustomDataset).filter_by(user_id=current_user.id, is_active=True).count()
-        if active_count >= settings.FREE_CUSTOM_API_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Free tier allows up to {settings.FREE_CUSTOM_API_LIMIT} custom URL-to-API endpoints.",
-            )
+    if not existing:
+        from billing import enforce_custom_api_limit
+        enforce_custom_api_limit(db, current_user)
 
     with Timer() as t:
         extracted = await extract_from_url(
@@ -731,9 +727,13 @@ def get_my_dataset_data(
     db: Session = Depends(get_db),
 ):
     """Serve paginated data from a user's published custom API (JWT or omni_ API key)."""
+    from billing import check_and_increment_usage, enforce_page_size
+    enforce_page_size(current_user, page_size)
+
     ds = db.query(CustomDataset).filter_by(user_id=current_user.id, slug=slug, is_active=True).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Custom dataset not found.")
+    check_and_increment_usage(db, current_user, "api_calls")
 
     with Timer() as t:
         local_path = storage_manager.download_dataset(
