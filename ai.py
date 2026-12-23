@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ai_router import ai_router
-from auth import get_current_session_user, get_current_user
+from auth import get_current_session_user, get_current_user, require_scope
 from config import settings
 from database import get_db
 from models import APIKey, CustomDataset, Dataset, SavedDataset, SearchHistory, UsageStat, User, _iso_utc
@@ -424,7 +424,7 @@ class BuildPilotRequest(BaseModel):
 async def analyze(
     request: Request,
     body: BuildPilotRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("buildpilot:use")),
     db: Session = Depends(get_db),
 ):
     """
@@ -463,7 +463,7 @@ async def analyze(
 async def analyze_stream(
     request: Request,
     body: BuildPilotRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("buildpilot:use")),
     db: Session = Depends(get_db),
 ):
     """BuildPilot v2 Server-Sent Events (SSE) progress + blueprint stream."""

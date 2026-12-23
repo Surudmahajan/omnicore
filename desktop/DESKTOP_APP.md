@@ -15,8 +15,15 @@ python desktop_app.py
 
 ## Build Standalone Windows `.exe` + Desktop Icon
 ```powershell
-.\desktop\build_desktop.ps1
+powershell -ExecutionPolicy Bypass -File .\desktop\build_desktop.ps1
 # Optional: create Desktop shortcut with OmniCore icon
-.\desktop\create_shortcut.ps1
+powershell -ExecutionPolicy Bypass -File .\desktop\create_shortcut.ps1
 ```
 Output executable: `dist\OmniCore\OmniCore.exe`
+
+## Build Windows Setup Installer (`OmniCoreSetup.exe`)
+Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install -e --id JRSoftware.InnoSetup`):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\desktop\build_installer.ps1
+```
+Output installer: `dist\OmniCoreSetup.exe` (preserves `%LOCALAPPDATA%\OmniCore` across upgrades).

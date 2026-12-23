@@ -268,6 +268,32 @@ def require_role(*roles: str):
     return _dep
 
 
+ALLOWED_API_KEY_SCOPES = ("datasets:read", "buildpilot:use", "extractor:write", "mcp:access")
+DEFAULT_API_KEY_SCOPES = ["datasets:read", "mcp:access"]
+
+
+def require_scope(required_scope: str):
+    """
+    FastAPI dependency — authenticates JWT session OR omni_ API key carrying `required_scope`.
+    """
+    def _dep(
+        credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+        db: Session = Depends(get_db),
+    ) -> User:
+        if not credentials:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = credentials.credentials
+        if token.startswith("omni_"):
+            return _authenticate_api_key(token, db, required_scope=required_scope)
+        return _authenticate_jwt(token, db)
+
+    return _dep
+
+
 # ── Pydantic Schemas ──────────────────────────────────────────────────────────
 
 class RegisterRequest(BaseModel):
@@ -293,6 +319,7 @@ class ChangePasswordRequest(BaseModel):
 class CreateAPIKeyRequest(BaseModel):
     name: str = Field("Default Key", min_length=1, max_length=100)
     expires_in_days: Optional[int] = Field(90, ge=1, le=365)
+    scopes: Optional[list[str]] = None
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
@@ -327,7 +354,7 @@ def register(request: Request, body: RegisterRequest, db: Session = Depends(get_
                     key_hash=key_hash,
                     key_prefix=key_prefix,
                     name="Desktop Key",
-                    scopes=json.dumps(["datasets:read"]),
+                    scopes=json.dumps(DEFAULT_API_KEY_SCOPES),
                     expires_at=utcnow() + timedelta(days=90),
                 )
                 db.add(api_key)
@@ -391,7 +418,7 @@ def register(request: Request, body: RegisterRequest, db: Session = Depends(get_
             key_hash=key_hash,
             key_prefix=key_prefix,
             name="Default Key",
-            scopes=json.dumps(["datasets:read"]),
+            scopes=json.dumps(DEFAULT_API_KEY_SCOPES),
             expires_at=utcnow() + timedelta(days=90),
         )
         db.add(api_key)
@@ -731,6 +758,17 @@ def create_api_key(
     from billing import enforce_api_key_limit
     enforce_api_key_limit(db, current_user)
 
+    chosen_scopes = DEFAULT_API_KEY_SCOPES
+    if body.scopes is not None:
+        cleaned = list(dict.fromkeys(s.strip() for s in body.scopes if isinstance(s, str) and s.strip()))
+        invalid = [s for s in cleaned if s not in ALLOWED_API_KEY_SCOPES]
+        if not cleaned or invalid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid API key scopes. Allowed: {', '.join(ALLOWED_API_KEY_SCOPES)}.",
+            )
+        chosen_scopes = cleaned
+
     raw_key, key_hash, key_prefix = generate_api_key()
     expires_at = utcnow() + timedelta(days=body.expires_in_days) if body.expires_in_days else None
     api_key = APIKey(
@@ -738,7 +776,7 @@ def create_api_key(
         key_hash=key_hash,
         key_prefix=key_prefix,
         name=body.name.strip()[:100],
-        scopes=json.dumps(["datasets:read"]),
+        scopes=json.dumps(chosen_scopes),
         expires_at=expires_at,
     )
     db.add(api_key)

@@ -481,3 +481,49 @@ def desktop_clear_byok():
     settings.OPENROUTER_API_KEY = None
     settings.NVIDIA_API_KEY = None
     return success_response(data={"byok_configured": {"openrouter": False, "nvidia": False}})
+
+
+def _parse_semver(raw: str) -> tuple[int, ...]:
+    nums: list[int] = []
+    for part in (raw or "").lstrip("vV").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        nums.append(int(digits) if digits else 0)
+    return tuple(nums or [0])
+
+
+@router.get("/update-check")
+def desktop_update_check():
+    """Non-blocking GitHub Releases version check for OmniCore.exe (never auto-executes)."""
+    _require_desktop_mode()
+    current = settings.APP_VERSION
+    release_url = "https://github.com/Surudmahajan/omnicore/releases"
+    try:
+        resp = httpx.get(
+            "https://api.github.com/repos/Surudmahajan/omnicore/releases/latest",
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=5.0,
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            latest = str(payload.get("tag_name") or current).lstrip("vV")
+            return success_response(
+                data={
+                    "current_version": current,
+                    "latest_version": latest,
+                    "update_available": _parse_semver(latest) > _parse_semver(current),
+                    "release_url": payload.get("html_url") or release_url,
+                    "checked_source": "github_releases",
+                }
+            )
+    except Exception as exc:
+        logger.info("Update check skipped (%s).", exc)
+
+    return success_response(
+        data={
+            "current_version": current,
+            "latest_version": current,
+            "update_available": False,
+            "release_url": release_url,
+            "checked_source": "local",
+        }
+    )

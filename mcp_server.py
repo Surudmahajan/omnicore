@@ -22,7 +22,7 @@ import pyarrow.parquet as pq
 from sqlalchemy.orm import Session
 
 from ai import run_buildpilot, search_datasets
-from auth import get_current_session_user, get_current_user
+from auth import get_current_session_user, get_current_user, require_scope
 from config import settings
 from database import db_session, get_db
 from datasets import SOLUTION_PACKS
@@ -300,7 +300,7 @@ mcp_config_router = APIRouter(prefix="/mcp", tags=["MCP"])
 @limiter.limit(settings.RATE_LIMIT_MCP)
 async def mcp_http_endpoint(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("mcp:access")),
     db: Session = Depends(get_db),
 ):
     """Remote Streamable/HTTP JSON-RPC 2.0 MCP endpoint authenticated via Bearer omni_ key or JWT."""
