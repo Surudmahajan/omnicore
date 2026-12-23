@@ -253,11 +253,12 @@ class AcquisitionPipeline:
                 new_version = None
                 ds_dict_base = None
 
-        # Perform network HF upload outside DB transaction so locks aren't held
+        # Perform network 2-way storage upload outside DB transaction so locks aren't held
+        upload_report = None
         if result.success and result.record_count > 0 and df is not None:
-            from hf_storage import hf_storage
-            hf_storage.upload_dataset(df, cat, slug, ds_dict_base, new_version)
-            registry = hf_storage.get_registry()
+            from storage import storage_manager
+            upload_report = storage_manager.upload_dataset(df, cat, slug, ds_dict_base, new_version)
+            registry = storage_manager.get_registry()
             updated = False
             for i, entry in enumerate(registry):
                 if entry.get("slug") == slug:
@@ -266,7 +267,7 @@ class AcquisitionPipeline:
                     break
             if not updated:
                 registry.append(ds_dict_base)
-            hf_storage.update_registry(registry)
+            storage_manager.update_registry(registry)
 
         with db_session() as db:
             dataset = db.query(Dataset).filter_by(slug=slug).first()
@@ -277,25 +278,33 @@ class AcquisitionPipeline:
                     dataset_id=dataset.id, is_current=True
                 ).update({"is_current": False})
 
+                final_hash = (upload_report or {}).get("sha256") or result.integrity_hash
+                final_size = (upload_report or {}).get("file_size_bytes") or file_size
+                backends_info = (upload_report or {}).get("backends") or {}
+                ok_backends = (upload_report or {}).get("ok_backends") or ["local-cache"]
+
                 dataset.version = new_version
                 dataset.record_count = result.record_count
                 dataset.columns_count = columns_count
-                dataset.file_size_bytes = file_size
+                dataset.file_size_bytes = final_size
                 dataset.file_format = "parquet"
                 dataset.schema_info = json.dumps(result.schema_info)
                 dataset.statistics = json.dumps(result.statistics)
                 dataset.quality_score = result.quality_score
-                dataset.integrity_hash = result.integrity_hash
+                dataset.integrity_hash = final_hash
                 dataset.last_sync = utcnow()
+                dataset.downloaded_date = utcnow()
                 dataset.processing_status = "ready"
+                dataset.mirror_backends = json.dumps(backends_info)
+                dataset.mirror_synced_at = utcnow()
 
                 version = DatasetVersion(
                     dataset_id=dataset.id,
                     version=new_version,
                     record_count=result.record_count,
                     quality_score=result.quality_score,
-                    integrity_hash=result.integrity_hash,
-                    changelog=f"Synced {result.record_count} records to HF Registry.",
+                    integrity_hash=final_hash,
+                    changelog=f"Synced {result.record_count} records ({', '.join(ok_backends)}).",
                     is_current=True,
                 )
                 db.add(version)

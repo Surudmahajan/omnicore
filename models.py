@@ -143,6 +143,8 @@ class Dataset(Base):
     quality_score = Column(Float, nullable=False, default=0.0)    # 0.0–10.0
     integrity_hash = Column(String(64), nullable=True)             # SHA-256 of dataset file
     processing_status = Column(String(50), nullable=False, default="ready")
+    mirror_backends = Column(Text, nullable=True)                  # JSON dict of mirror status per backend
+    mirror_synced_at = Column(DateTime(timezone=True), nullable=True)
 
     # Discovery
     popularity = Column(Integer, default=0, nullable=False)
@@ -173,6 +175,10 @@ class Dataset(Base):
     @property
     def statistics_dict(self) -> dict:
         return json.loads(self.statistics) if self.statistics else {}
+
+    @property
+    def mirror_backends_dict(self) -> dict:
+        return json.loads(self.mirror_backends) if self.mirror_backends else {}
 
     def to_dict(self, include_provenance: bool = True) -> dict:
         d = {
@@ -207,6 +213,8 @@ class Dataset(Base):
                 "license": self.license,
                 "downloaded_date": _iso_utc(self.downloaded_date),
                 "integrity_hash": self.integrity_hash,
+                "storage_mirrors": self.mirror_backends_dict,
+                "mirror_synced_at": _iso_utc(self.mirror_synced_at),
             }
             d["schema"] = self.schema_dict
             d["statistics"] = self.statistics_dict

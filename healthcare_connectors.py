@@ -1,11 +1,11 @@
 import logging
-import json
-from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
+from typing import Optional
 
 from connectors import BaseConnector
 
-logger = logging.getLogger("omnicore.connectors")
+logger = logging.getLogger("omnicore.connectors.healthcare")
+
 
 class WHOConnector(BaseConnector):
     name = "who"
@@ -13,69 +13,66 @@ class WHOConnector(BaseConnector):
 
     def __init__(self, config: Optional[dict] = None):
         super().__init__(config)
-        self.indicator_code = self.config.get("indicator_code", "WHOSIS_000001") # Default: Life expectancy
+        self.indicator_code = self.config.get("indicator_code", "WHOSIS_000001")
 
     def download(self) -> list[dict]:
-        # $top=2000 to limit massive datasets while retaining global coverage
         url = f"{self.BASE_URL}/{self.indicator_code}"
-        logger.info(f"Downloading WHO data from {url}")
+        logger.info("Downloading WHO data from %s", url)
         resp = self._get(url)
-        if resp.status_code == 200:
-            data = resp.json()
-            return data.get("value", [])
-        return []
+        resp.raise_for_status()
+        return resp.json().get("value", [])[:2000]
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if "SpatialDim" in r and "NumericValue" in r]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        normalised = []
-        for rec in records:
-            normalised.append({
+        return [
+            {
                 "country_code": rec.get("SpatialDim"),
                 "year": rec.get("TimeDim"),
                 "indicator": rec.get("IndicatorCode"),
                 "value": rec.get("NumericValue"),
                 "gender": rec.get("Dim1", "TOTAL"),
-                "last_updated": datetime.now(timezone.utc).isoformat()
-            })
-        return normalised
+                "last_updated": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            for rec in records
+        ]
 
 
 class WorldBankHealthConnector(BaseConnector):
-    name = "worldbank"
+    name = "worldbank-health"
     BASE_URL = "https://api.worldbank.org/v2/country/all/indicator"
 
     def __init__(self, config: Optional[dict] = None):
         super().__init__(config)
-        self.indicator_code = self.config.get("indicator_code", "SP.POP.TOTL") # Default: Total Population
+        self.indicator_code = self.config.get("indicator_code", "SP.POP.TOTL")
 
     def download(self) -> list[dict]:
         url = f"{self.BASE_URL}/{self.indicator_code}?format=json&per_page=2000"
-        logger.info(f"Downloading World Bank data from {url}")
+        logger.info("Downloading World Bank health data from %s", url)
         resp = self._get(url)
-        if resp.status_code == 200:
-            data = resp.json()
-            if len(data) > 1 and isinstance(data[1], list):
-                return data[1]
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
+            return data[1]
         return []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if "country" in r and "value" in r and r["value"] is not None]
+        valid = [r for r in records if "country" in r and r.get("value") is not None]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        normalised = []
-        for rec in records:
-            normalised.append({
+        return [
+            {
                 "country_iso3": rec.get("countryiso3code"),
-                "country_name": rec.get("country", {}).get("value"),
+                "country_name": (rec.get("country") or {}).get("value"),
                 "year": rec.get("date"),
-                "indicator": rec.get("indicator", {}).get("value"),
-                "value": rec.get("value")
-            })
-        return normalised
+                "indicator": (rec.get("indicator") or {}).get("value"),
+                "value": rec.get("value"),
+            }
+            for rec in records
+        ]
 
 
 class DiseaseShConnector(BaseConnector):
@@ -83,12 +80,11 @@ class DiseaseShConnector(BaseConnector):
     BASE_URL = "https://disease.sh/v3/covid-19/countries"
 
     def download(self) -> list[dict]:
-        logger.info(f"Downloading from Disease.sh")
-        # Ensure we send a valid user agent
-        resp = self._get(self.BASE_URL, headers={"User-Agent": "OmniCore/1.0"})
-        if resp.status_code == 200:
-            return resp.json()
-        return []
+        logger.info("Downloading COVID-19 stats from disease.sh")
+        resp = self._get(self.BASE_URL)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if "country" in r and "cases" in r]
@@ -97,19 +93,28 @@ class DiseaseShConnector(BaseConnector):
     def normalize(self, records: list[dict]) -> list[dict]:
         normalised = []
         for rec in records:
-            normalised.append({
-                "country": rec.get("country"),
-                "iso2": rec.get("countryInfo", {}).get("iso2"),
-                "iso3": rec.get("countryInfo", {}).get("iso3"),
-                "population": rec.get("population"),
-                "total_cases": rec.get("cases"),
-                "total_deaths": rec.get("deaths"),
-                "total_recovered": rec.get("recovered"),
-                "active_cases": rec.get("active"),
-                "cases_per_million": rec.get("casesPerOneMillion"),
-                "deaths_per_million": rec.get("deathsPerOneMillion"),
-                "last_updated": datetime.fromtimestamp(rec.get("updated", 0) / 1000).isoformat() if rec.get("updated") else None
-            })
+            info = rec.get("countryInfo") or {}
+            updated = rec.get("updated")
+            ts = (
+                datetime.fromtimestamp(updated / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                if updated
+                else None
+            )
+            normalised.append(
+                {
+                    "country": rec.get("country"),
+                    "iso2": info.get("iso2"),
+                    "iso3": info.get("iso3"),
+                    "population": rec.get("population"),
+                    "total_cases": rec.get("cases"),
+                    "total_deaths": rec.get("deaths"),
+                    "total_recovered": rec.get("recovered"),
+                    "active_cases": rec.get("active"),
+                    "cases_per_million": rec.get("casesPerOneMillion"),
+                    "deaths_per_million": rec.get("deathsPerOneMillion"),
+                    "last_updated": ts,
+                }
+            )
         return normalised
 
 
@@ -122,17 +127,14 @@ class HFMedicalDatasetConnector(BaseConnector):
         self.dataset_id = self.config.get("dataset_id", "keivalya/MedQuad-MedicalQnADataset")
 
     def download(self) -> list[dict]:
-        # Encode dataset ID
         from urllib.parse import quote_plus
+
         safe_id = quote_plus(self.dataset_id)
         url = f"{self.BASE_URL}?dataset={safe_id}&config=default&split=train&offset=0&length=100"
-        
-        logger.info(f"Downloading from Hugging Face Datasets API: {url}")
+        logger.info("Downloading Medical QA from HuggingFace Datasets Server")
         resp = self._get(url)
-        if resp.status_code == 200:
-            data = resp.json()
-            return data.get("rows", [])
-        return []
+        resp.raise_for_status()
+        return resp.json().get("rows", [])
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if "row" in r and isinstance(r["row"], dict)]
@@ -140,66 +142,58 @@ class HFMedicalDatasetConnector(BaseConnector):
 
     def normalize(self, records: list[dict]) -> list[dict]:
         normalised = []
-        for rec in records:
+        for idx, rec in enumerate(records, 1):
             row_data = rec.get("row", {})
-            normalized_row = {k.lower(): v for k, v in row_data.items()}
-            normalized_row["dataset_source"] = self.dataset_id
-            normalised.append(normalized_row)
+            norm = {k.lower(): v for k, v in row_data.items()}
+            norm.setdefault("id", idx)
+            norm["dataset_source"] = self.dataset_id
+            normalised.append(norm)
         return normalised
 
 
 class HospitalConnector(BaseConnector):
-    name = "hospitals"
+    """Official US CMS Hospital General Information dataset (replaces placeholder mock)."""
 
-    def __init__(self, config: Optional[dict] = None):
-        super().__init__(config)
-        self.country = self.config.get("country", "US")
-        self.primary_url = self.config.get("primary_url")
-        self.fallback_url = "https://jsonplaceholder.typicode.com/users"
+    name = "hospitals"
+    CMS_URL = "https://data.cms.gov/provider-data/api/1/datastore/query/xubh-q36u/0"
 
     def download(self) -> list[dict]:
-        if self.primary_url:
-            logger.info(f"Trying primary hospital API: {self.primary_url}")
-            resp = self._get(self.primary_url, headers={"User-Agent": "OmniCore/1.0"})
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, list): return data
-                if isinstance(data, dict) and "results" in data: return data["results"]
-                if isinstance(data, dict) and "features" in data: return data["features"]
-        
-        if self.fallback_url:
-            logger.warning(f"Primary failed. Using fallback hospital URL: {self.fallback_url}")
-            resp = self._get(self.fallback_url, headers={"User-Agent": "OmniCore/1.0"})
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    if isinstance(data, list): return data
-                    if isinstance(data, dict) and "features" in data: return data["features"]
-                except Exception:
-                    pass
+        url = self.config.get("primary_url") or self.CMS_URL
+        logger.info("Downloading hospital directory from %s", url)
+        resp = self._get(url, params={"limit": 500, "offset": 0})
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            return data["results"]
+        if isinstance(data, list):
+            return data
         return []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if isinstance(r, dict)]
+        valid = [
+            r for r in records
+            if isinstance(r, dict) and (r.get("facility_name") or r.get("name"))
+        ]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
         normalised = []
         for rec in records:
-            props = rec.get("properties", rec)
-            name = props.get("name") or props.get("hospital_name") or props.get("facility_name") or "Unknown Facility"
-            city = props.get("city") or props.get("municipality") or ""
-            state = props.get("state") or props.get("province") or ""
-            status = props.get("status") or props.get("type") or ""
-            
-            normalised.append({
-                "country": self.country,
-                "name": name,
-                "city": city,
-                "state": state,
-                "type": status,
-                "raw_data": json.dumps(props)
-            })
+            normalised.append(
+                {
+                    "facility_id": str(rec.get("facility_id") or rec.get("provider_id") or ""),
+                    "name": rec.get("facility_name") or rec.get("name") or "",
+                    "address": rec.get("address") or "",
+                    "city": rec.get("citytown") or rec.get("city") or "",
+                    "state": rec.get("state") or "",
+                    "zip_code": str(rec.get("zip_code") or ""),
+                    "county": rec.get("countyparish") or "",
+                    "hospital_type": rec.get("hospital_type") or "",
+                    "ownership": rec.get("hospital_ownership") or "",
+                    "emergency_services": str(rec.get("emergency_services") or ""),
+                    "overall_rating": rec.get("hospital_overall_rating"),
+                }
+            )
         return normalised
 
 
@@ -208,21 +202,19 @@ class OurWorldInDataConnector(BaseConnector):
     BASE_URL = "https://raw.githubusercontent.com/owid/covid-19-data/master/public/data/latest/owid-covid-latest.json"
 
     def download(self) -> list[dict]:
-        logger.info(f"Downloading from OWID: {self.BASE_URL}")
+        logger.info("Downloading epidemiological data from OWID")
         resp = self._get(self.BASE_URL)
-        if resp.status_code == 200:
-            data = resp.json()
-            return [v for k, v in data.items()]
-        return []
+        resp.raise_for_status()
+        data = resp.json()
+        return list(data.values()) if isinstance(data, dict) else []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if "location" in r and "continent" in r]
+        valid = [r for r in records if isinstance(r, dict) and "location" in r and r.get("continent")]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        normalised = []
-        for rec in records:
-            normalised.append({
+        return [
+            {
                 "location": rec.get("location"),
                 "continent": rec.get("continent"),
                 "total_cases": rec.get("total_cases"),
@@ -232,6 +224,7 @@ class OurWorldInDataConnector(BaseConnector):
                 "total_vaccinations": rec.get("total_vaccinations"),
                 "people_vaccinated": rec.get("people_vaccinated"),
                 "population": rec.get("population"),
-                "last_updated_date": rec.get("last_updated_date")
-            })
-        return normalised
+                "last_updated_date": rec.get("last_updated_date"),
+            }
+            for rec in records
+        ]

@@ -63,10 +63,22 @@ class Settings(BaseSettings):
     # ── Sync Engine ───────────────────────────────────────────────────────────
     SYNC_INTERVAL_HOURS: int = 24
 
+    # ── 2-Way Cloud Storage (Primary + Failover) ─────────────────────────────
+    STORAGE_PRIMARY: str = "hf"            # "hf" or "s3"
+    STORAGE_SECONDARY: str = "s3"          # "s3", "hf", or "none"
+
     # ── HuggingFace Registry & Deployment ────────────────────────────────────
     HF_TOKEN: Optional[str] = None
     HF_ORG_NAME: str = "omnicore-data"
     HF_SPACE_URL: Optional[str] = None
+
+    # ── S3-Compatible Failover Storage (Backblaze B2 / Cloudflare R2 / MinIO) ─
+    S3_ENDPOINT_URL: Optional[str] = None
+    S3_REGION: str = "us-east-1"
+    S3_BUCKET: Optional[str] = None
+    S3_ACCESS_KEY_ID: Optional[str] = None
+    S3_SECRET_ACCESS_KEY: Optional[str] = None
+    S3_PREFIX: str = "omnicore-registry"
 
     # ── Validation ────────────────────────────────────────────────────────────
     @model_validator(mode="after")

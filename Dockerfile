@@ -22,8 +22,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Copy application code and frontend build
+# Copy application code, migrations, and frontend build
 COPY *.py .
+COPY alembic.ini .
+COPY alembic/ alembic/
 COPY static/ static/
 
 # Create data directories
@@ -47,5 +49,5 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
     CMD python -c "import httpx; httpx.get('http://localhost:7860/health').raise_for_status()"
 
-# Start the server
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1 --log-level info --proxy-headers --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1}"]
+# Run pending DB migrations safely on startup, then launch ASGI server
+CMD ["sh", "-c", "alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1 --log-level info --proxy-headers --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1}"]

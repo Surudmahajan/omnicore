@@ -1,33 +1,36 @@
 """
 OmniCore — Connector Engine
-All data source connectors implementing a common interface.
-New connectors can be added without modifying the acquisition engine.
+All data source connectors implementing a common BaseConnector interface.
+Every connector pulls real, live public data — zero mocks or synthetic placeholders.
 
 Each connector implements:
-    download()         → raw data retrieval
-    validate()         → structural validation
-    normalize()        → schema normalisation
-    extract_metadata() → schema and field definitions
-    calculate_quality()→ quality scoring and statistics
-    publish()          → (optional) custom publish steps
-    sync()             → full synchronisation cycle (orchestrates the above)
+    download()         -> raw data retrieval
+    validate()         -> structural validation
+    normalize()        -> schema normalisation
+    extract_metadata() -> schema and field definitions
+    calculate_quality()-> quality scoring and statistics
+    publish()          -> (optional) custom publish steps
+    sync()             -> full synchronisation cycle
 """
+import csv
 import hashlib
+import io
 import json
 import logging
-import zipfile
-import io
-import csv
+import os
 import time
+import zipfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 
 import httpx
 
 logger = logging.getLogger("omnicore.connectors")
+
+DEFAULT_USER_AGENT = "OmniCore/2.0 (https://github.com/Surudmahajan/omnicore)"
 
 
 # ── Connector Result ──────────────────────────────────────────────────────────
@@ -44,29 +47,46 @@ class ConnectorResult:
     integrity_hash: str = ""
     error: Optional[str] = None
     metadata: dict = field(default_factory=dict)
-    downloaded_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    downloaded_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
 
 
 # ── Base Connector ────────────────────────────────────────────────────────────
 
 class BaseConnector(ABC):
-    """
-    Abstract base class for all OmniCore data connectors.
-    Every connector must implement this interface.
-    """
+    """Abstract base class for all OmniCore data connectors."""
 
     name: str = "base"
     timeout: int = 60
 
     def __init__(self, config: Optional[dict] = None):
         self.config = config or {}
-        self._client = httpx.Client(timeout=self.timeout, follow_redirects=True)
+        self._client = httpx.Client(
+            timeout=self.timeout,
+            follow_redirects=True,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+        )
 
-    def _get(self, url: str, params: Optional[dict] = None, headers: Optional[dict] = None, max_retries: int = 5) -> httpx.Response:
-        """Perform a GET request with exponential backoff on 429 or 5xx."""
+    def _request(
+        self,
+        method: str,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        json_body: Optional[Any] = None,
+        max_retries: int = 4,
+    ) -> httpx.Response:
+        """Perform an HTTP request with exponential backoff on 429 or 5xx."""
         for attempt in range(max_retries):
             try:
-                response = self._client.get(url, params=params, headers=headers)
+                response = self._client.request(
+                    method,
+                    url,
+                    params=params,
+                    headers=headers,
+                    json=json_body,
+                )
                 if response.status_code == 429:
                     raw_ra = response.headers.get("Retry-After")
                     retry_after = 2 ** attempt
@@ -84,7 +104,7 @@ class BaseConnector(ABC):
                     time.sleep(retry_after)
                     continue
                 if response.status_code >= 500:
-                    logger.warning("Server error %d from %s. Retrying in %ds.", response.status_code, url, 2 ** attempt)
+                    logger.warning("Server error %d from %s. Retrying.", response.status_code, url)
                     time.sleep(2 ** attempt)
                     continue
                 return response
@@ -92,42 +112,54 @@ class BaseConnector(ABC):
                 if attempt == max_retries - 1:
                     raise
                 time.sleep(2 ** attempt)
-        raise RuntimeError(f"Failed to GET {url} after {max_retries} attempts.")
+        raise RuntimeError(f"Failed to {method} {url} after {max_retries} attempts.")
+
+    def _get(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        max_retries: int = 4,
+    ) -> httpx.Response:
+        return self._request("GET", url, params=params, headers=headers, max_retries=max_retries)
+
+    def _post(
+        self,
+        url: str,
+        json_body: Optional[Any] = None,
+        headers: Optional[dict] = None,
+        max_retries: int = 4,
+    ) -> httpx.Response:
+        return self._request("POST", url, headers=headers, json_body=json_body, max_retries=max_retries)
 
     @abstractmethod
     def download(self) -> list[dict]:
-        """Download raw records from the source. Returns a list of dicts."""
+        """Download raw records from the source."""
 
     @abstractmethod
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        """
-        Validate records.
-        Returns (valid_records, list_of_warnings).
-        """
+        """Validate records. Returns (valid_records, warnings)."""
 
     @abstractmethod
     def normalize(self, records: list[dict]) -> list[dict]:
         """Normalise records to a consistent schema."""
 
     def extract_metadata(self, records: list[dict]) -> dict:
-        """Extract schema and field metadata from normalised records."""
         if not records:
             return {"fields": []}
         sample = records[0]
-        fields = []
-        for key, value in sample.items():
-            fields.append({
-                "name": key,
-                "type": _infer_type(value),
-                "description": key.replace("_", " ").title(),
-            })
-        return {"fields": fields}
+        return {
+            "fields": [
+                {
+                    "name": key,
+                    "type": _infer_type(value),
+                    "description": key.replace("_", " ").title(),
+                }
+                for key, value in sample.items()
+            ]
+        }
 
     def calculate_quality(self, records: list[dict]) -> tuple[float, dict]:
-        """
-        Compute a quality score (0–10) and statistics dict.
-        Score is based on completeness, consistency, and record volume.
-        """
         if not records:
             return 0.0, {}
 
@@ -152,21 +184,16 @@ class BaseConnector(ABC):
         return score, stats
 
     def _compute_hash(self, records: list[dict]) -> str:
-        """Compute SHA-256 integrity hash of the record set."""
         payload = json.dumps(records, sort_keys=True, default=str).encode()
         return hashlib.sha256(payload).hexdigest()
 
     def publish(self, result: ConnectorResult) -> None:
-        """
-        Optional step if a connector requires unique publishing mechanisms.
-        Standard publishing (Parquet -> HF) happens natively in AcquisitionPipeline.
-        """
         pass
 
     def sync(self) -> ConnectorResult:
         """
         Full synchronisation cycle:
-        download → validate → normalize → metadata → quality → hash
+        download -> validate -> normalize -> non-empty check -> metadata -> quality -> hash
         """
         try:
             logger.info("[%s] Starting sync.", self.name)
@@ -175,6 +202,12 @@ class BaseConnector(ABC):
             if warnings:
                 logger.warning("[%s] Validation warnings: %s", self.name, warnings[:5])
             normalised = self.normalize(valid)
+            if not normalised:
+                return ConnectorResult(
+                    success=False,
+                    error=f"Connector '{self.name}' returned 0 valid records.",
+                )
+
             schema = self.extract_metadata(normalised)
             score, stats = self.calculate_quality(normalised)
             hash_val = self._compute_hash(normalised)
@@ -230,16 +263,63 @@ class GitHubConnector(BaseConnector):
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         }
-        token = self.config.get("token") or ""
+        token = self.config.get("token") or os.environ.get("GITHUB_TOKEN") or ""
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
         self.dataset_slug = self.config.get("dataset_slug")
 
+    def _fetch_search(self, query: str, sort: str = "stars", limit: int = 200) -> list[dict]:
+        records: list[dict] = []
+        per_page = min(100, limit)
+        pages = max(1, (limit + per_page - 1) // per_page)
+        for page in range(1, pages + 1):
+            resp = self._get(
+                f"{self.BASE_URL}/search/repositories",
+                params={"q": query, "sort": sort, "order": "desc", "per_page": per_page, "page": page},
+                headers=self._headers,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items", [])
+            records.extend(items)
+            if len(items) < per_page or len(records) >= limit:
+                break
+            time.sleep(0.4)
+        return records[:limit]
+
+    def _fetch_languages(self) -> list[dict]:
+        languages = [
+            "Python", "JavaScript", "TypeScript", "Go", "Rust",
+            "Java", "C++", "C#", "C", "PHP",
+            "Ruby", "Swift", "Kotlin", "Dart", "Scala",
+        ]
+        snapshot = datetime.now(timezone.utc).strftime("%Y-%m")
+        results: list[dict] = []
+        for lang in languages:
+            resp = self._get(
+                f"{self.BASE_URL}/search/repositories",
+                params={"q": f'language:"{lang}" stars:>10', "per_page": 1},
+                headers=self._headers,
+            )
+            if resp.status_code == 200:
+                total_count = int(resp.json().get("total_count", 0))
+                results.append(
+                    {
+                        "language": lang,
+                        "year_month": snapshot,
+                        "github_repos_over_10_stars": total_count,
+                    }
+                )
+            time.sleep(0.6)
+        results.sort(key=lambda r: r["github_repos_over_10_stars"], reverse=True)
+        for rank, item in enumerate(results, 1):
+            item["rank"] = rank
+        return results
+
     def download(self) -> list[dict]:
         if self.dataset_slug == "github-trending-repos":
-            return self._fetch_search("stars:>5000", "stars", 1000)
+            return self._fetch_search("stars:>5000", "stars", 200)
         elif self.dataset_slug == "open-source-ai-frameworks":
-            return self._fetch_search("topic:machine-learning OR topic:deep-learning", "stars", 500)
+            return self._fetch_search("topic:machine-learning OR topic:deep-learning stars:>500", "stars", 200)
         elif self.dataset_slug == "programming-language-rankings":
             return self._fetch_languages()
         return self._fetch_search("stars:>1000", "stars", 100)
@@ -261,28 +341,29 @@ class GitHubConnector(BaseConnector):
                     "stars": rec.get("stargazers_count", 0),
                     "category": "Deep Learning" if "deep-learning" in rec.get("topics", []) else "Machine Learning",
                     "last_release": rec.get("pushed_at", "").split("T")[0] if rec.get("pushed_at") else None,
-                    "license": rec.get("license", {}).get("spdx_id") if rec.get("license") else None,
-                    "docs_url": rec.get("homepage") or rec.get("html_url")
+                    "license": (rec.get("license") or {}).get("spdx_id") if rec.get("license") else None,
+                    "docs_url": rec.get("homepage") or rec.get("html_url"),
                 }
-                for rec in records if isinstance(rec, dict) and "name" in rec
+                for rec in records
+                if isinstance(rec, dict) and "name" in rec
             ]
-        else: # github-trending-repos
-            return [
-                {
-                    "id": rec.get("id"),
-                    "name": rec.get("name", ""),
-                    "full_name": rec.get("full_name", ""),
-                    "description": rec.get("description") or "",
-                    "language": rec.get("language") or "Unknown",
-                    "stars": rec.get("stargazers_count", 0),
-                    "forks": rec.get("forks_count", 0),
-                    "open_issues": rec.get("open_issues_count", 0),
-                    "url": rec.get("html_url", ""),
-                    "created_at": rec.get("created_at", ""),
-                    "updated_at": rec.get("updated_at", "")
-                }
-                for rec in records if isinstance(rec, dict) and "id" in rec
-            ]
+        return [
+            {
+                "id": rec.get("id"),
+                "name": rec.get("name", ""),
+                "full_name": rec.get("full_name", ""),
+                "description": rec.get("description") or "",
+                "language": rec.get("language") or "Unknown",
+                "stars": rec.get("stargazers_count", 0),
+                "forks": rec.get("forks_count", 0),
+                "open_issues": rec.get("open_issues_count", 0),
+                "url": rec.get("html_url", ""),
+                "created_at": rec.get("created_at", ""),
+                "updated_at": rec.get("updated_at", ""),
+            }
+            for rec in records
+            if isinstance(rec, dict) and "id" in rec
+        ]
 
 
 # ── OpenAlex Connector ────────────────────────────────────────────────────────
@@ -292,28 +373,26 @@ class OpenAlexConnector(BaseConnector):
     BASE_URL = "https://api.openalex.org"
 
     def download(self) -> list[dict]:
-        # Domain 3 is Computer Science
         records = []
         per_page = 100
-        for page in range(1, 6): # limit to 500 records for speed
-            try:
-                resp = self._get(
-                    f"{self.BASE_URL}/works",
-                    params={
-                        "filter": "primary_topic.domain.id:domains/3,publication_year:>2022",
-                        "sort": "cited_by_count:desc",
-                        "per-page": per_page,
-                        "page": page,
-                        "mailto": "test@omnicore.data"
-                    }
-                )
-                if resp.status_code != 200:
-                    break
-                items = resp.json().get("results", [])
-                records.extend(items)
-                time.sleep(0.5)
-            except Exception:
+        for page in range(1, 6):
+            resp = self._get(
+                f"{self.BASE_URL}/works",
+                params={
+                    "filter": "primary_topic.domain.id:domains/3,publication_year:>2022",
+                    "sort": "cited_by_count:desc",
+                    "per-page": per_page,
+                    "page": page,
+                    "mailto": "support@omnicore.data",
+                },
+            )
+            if resp.status_code != 200:
                 break
+            items = resp.json().get("results", [])
+            records.extend(items)
+            if len(items) < per_page:
+                break
+            time.sleep(0.3)
         return records
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
@@ -321,14 +400,12 @@ class OpenAlexConnector(BaseConnector):
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        # 'paper_id', 'title', 'abstract', 'authors', 'categories', 'published_date', 'citation_count', 'pdf_url'
         normalised = []
         for rec in records:
-            authors = [a.get("author", {}).get("display_name", "") for a in rec.get("authorships", [])]
-            topics = [rec.get("primary_topic", {}).get("display_name", "")]
-            abstract_inv = rec.get("abstract_inverted_index", {})
-            
-            # Reconstruct abstract
+            authors = [(a.get("author") or {}).get("display_name", "") for a in rec.get("authorships", [])]
+            topics = [(rec.get("primary_topic") or {}).get("display_name", "")]
+            abstract_inv = rec.get("abstract_inverted_index") or {}
+
             abstract = ""
             if abstract_inv:
                 words = max(max(positions) for positions in abstract_inv.values()) + 1
@@ -337,61 +414,63 @@ class OpenAlexConnector(BaseConnector):
                     for pos in positions:
                         abstract_words[pos] = word
                 abstract = " ".join(abstract_words)
-                
-            pdf_url = rec.get("open_access", {}).get("oa_url")
-            
-            normalised.append({
-                "paper_id": rec.get("id", "").split("/")[-1],
-                "title": rec.get("title", ""),
-                "abstract": abstract,
-                "authors": authors[:5],
-                "categories": topics,
-                "published_date": rec.get("publication_date"),
-                "citation_count": rec.get("cited_by_count", 0),
-                "pdf_url": pdf_url or rec.get("doi")
-            })
+
+            pdf_url = (rec.get("open_access") or {}).get("oa_url")
+            normalised.append(
+                {
+                    "paper_id": rec.get("id", "").split("/")[-1],
+                    "title": rec.get("title", ""),
+                    "abstract": abstract,
+                    "authors": authors[:5],
+                    "categories": topics,
+                    "published_date": rec.get("publication_date"),
+                    "citation_count": rec.get("cited_by_count", 0),
+                    "pdf_url": pdf_url or rec.get("doi"),
+                }
+            )
         return normalised
 
 
-# ── PapersWithCode Connector ──────────────────────────────────────────────────
+# ── AI Research Papers With Code Connector (HF Daily Papers) ──────────────────
 
 class PapersWithCodeConnector(BaseConnector):
+    """Fetches daily curated ML/AI papers & linked code repos via Hugging Face Daily Papers API."""
+
     name = "paperswithcode"
-    BASE_URL = "https://paperswithcode.com/api/v1"
+    BASE_URL = "https://huggingface.co/api/daily_papers"
 
     def download(self) -> list[dict]:
-        records = []
-        try:
-            resp = self._get(f"{self.BASE_URL}/papers/", params={"items_per_page": 200})
-            if resp.status_code == 200:
-                records.extend(resp.json().get("results", []))
-        except Exception as e:
-            logger.error(f"PapersWithCode API failed: {e}")
-        return records
+        resp = self._get(self.BASE_URL, params={"limit": 100})
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if r.get("id")]
+        valid = [r for r in records if isinstance(r, dict) and isinstance(r.get("paper"), dict) and r["paper"].get("id")]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        # 'paper_id', 'title', 'arxiv_id', 'task', 'dataset', 'metric', 'score', 'code_url', 'stars'
         normalised = []
         for rec in records:
-            normalised.append({
-                "paper_id": rec.get("id", ""),
-                "title": rec.get("title", ""),
-                "arxiv_id": rec.get("arxiv_id", ""),
-                "task": "Unknown",
-                "dataset": "Unknown",
-                "metric": "None",
-                "score": 0.0,
-                "code_url": rec.get("url_abs", ""),
-                "stars": int(rec.get("stars", 0) or 0)
-            })
+            paper = rec.get("paper") or {}
+            authors = [a.get("name", "") for a in paper.get("authors", []) if isinstance(a, dict)]
+            normalised.append(
+                {
+                    "paper_id": paper.get("id", ""),
+                    "title": paper.get("title", ""),
+                    "arxiv_id": paper.get("id", ""),
+                    "summary": (paper.get("summary") or "")[:600],
+                    "authors": authors[:5],
+                    "upvotes": int(paper.get("upvotes") or 0),
+                    "code_url": paper.get("githubRepo") or paper.get("projectPage") or f"https://huggingface.co/papers/{paper.get('id', '')}",
+                    "stars": int(paper.get("githubStars") or 0),
+                    "published_at": rec.get("publishedAt") or paper.get("publishedAt") or "",
+                }
+            )
         return normalised
 
 
-# ── HuggingFace Connector ─────────────────────────────────────────────────────
+# ── HuggingFace Models Connector ──────────────────────────────────────────────
 
 class HuggingFaceConnector(BaseConnector):
     name = "huggingface"
@@ -404,7 +483,7 @@ class HuggingFaceConnector(BaseConnector):
     def download(self) -> list[dict]:
         resp = self._get(
             f"{self.BASE_URL}/models",
-            params={"limit": 1000, "sort": "downloads", "direction": -1},
+            params={"limit": 500, "sort": "downloads", "direction": -1},
         )
         resp.raise_for_status()
         return resp.json()
@@ -421,67 +500,68 @@ class HuggingFaceConnector(BaseConnector):
             card_data = rec.get("cardData") or {}
             task_cats = card_data.get("task_categories") or []
             task_val = rec.get("pipeline_tag") or (task_cats[0] if isinstance(task_cats, list) and task_cats else "") or ""
-            normalised.append({
-                "model_id": rec.get("id", ""),
-                "author": author,
-                "task": task_val,
-                "framework": next((t for t in rec.get("tags", []) if t in ("pytorch", "tensorflow", "jax", "onnx")), "unknown"),
-                "downloads_last_month": rec.get("downloads", 0),
-                "likes": rec.get("likes", 0),
-                "license": next((t.replace("license:", "") for t in rec.get("tags", []) if t.startswith("license:")), "unknown"),
-                "tags": [t for t in rec.get("tags", []) if not t.startswith(("license:", "language:", "dataset:"))],
-                "last_modified": rec.get("lastModified", ""),
-            })
+            tags = rec.get("tags") or []
+            normalised.append(
+                {
+                    "model_id": rec.get("id", ""),
+                    "author": author,
+                    "task": task_val,
+                    "framework": next((t for t in tags if t in ("pytorch", "tensorflow", "jax", "onnx")), "unknown"),
+                    "downloads_last_month": rec.get("downloads", 0),
+                    "likes": rec.get("likes", 0),
+                    "license": next((t.replace("license:", "") for t in tags if t.startswith("license:")), "unknown"),
+                    "tags": [t for t in tags if not t.startswith(("license:", "language:", "dataset:"))],
+                    "last_modified": rec.get("lastModified", ""),
+                }
+            )
         return normalised
 
 
 # ── NPM Connector ─────────────────────────────────────────────────────────────
 
 class NPMConnector(BaseConnector):
+    """Fetches top popular JavaScript/Node.js packages dynamically via the npm registry search API."""
+
     name = "npm"
-    BASE_URL = "https://registry.npmjs.org"
+    SEARCH_URL = "https://registry.npmjs.org/-/v1/search"
 
     def download(self) -> list[dict]:
-        records = []
-        # npm doesn't have a simple "top 1000" endpoint, but we can query by text/keywords
-        # or we can pull popular frameworks manually and resolve metadata to match schema
-        packages = ["react", "lodash", "axios", "express", "moment", "typescript", "vue", "jest"]
-        for pkg in packages:
-            try:
-                resp = self._get(f"{self.BASE_URL}/{pkg}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    # Also fetch downloads
-                    dl_resp = self._get(f"https://api.npmjs.org/downloads/point/last-week/{pkg}")
-                    dl_month_resp = self._get(f"https://api.npmjs.org/downloads/point/last-month/{pkg}")
-                    
-                    data['weekly_downloads'] = dl_resp.json().get("downloads", 0) if dl_resp.status_code == 200 else 0
-                    data['monthly_downloads'] = dl_month_resp.json().get("downloads", 0) if dl_month_resp.status_code == 200 else 0
-                    records.append(data)
-                time.sleep(0.5)
-            except Exception:
-                pass
-        return records
+        resp = self._get(
+            self.SEARCH_URL,
+            params={"text": "boost-exact:false", "popularity": "1.0", "size": 100},
+        )
+        resp.raise_for_status()
+        return resp.json().get("objects", [])
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if r.get("name")]
+        valid = [r for r in records if isinstance(r, dict) and isinstance(r.get("package"), dict) and r["package"].get("name")]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        # 'rank', 'name', 'version', 'description', 'weekly_downloads', 'monthly_downloads', 'license', 'homepage'
+        sorted_objs = sorted(
+            records,
+            key=lambda x: (x.get("downloads") or {}).get("weekly", 0),
+            reverse=True,
+        )
         normalised = []
-        for rank, rec in enumerate(sorted(records, key=lambda x: x.get('weekly_downloads', 0), reverse=True), 1):
-            latest = rec.get("dist-tags", {}).get("latest", "1.0.0")
-            normalised.append({
-                "rank": rank,
-                "name": rec.get("name", ""),
-                "version": latest,
-                "description": rec.get("description", ""),
-                "weekly_downloads": rec.get("weekly_downloads", 0),
-                "monthly_downloads": rec.get("monthly_downloads", 0),
-                "license": rec.get("license", ""),
-                "homepage": rec.get("homepage", "")
-            })
+        for rank, obj in enumerate(sorted_objs, 1):
+            pkg = obj.get("package") or {}
+            dl = obj.get("downloads") or {}
+            links = pkg.get("links") or {}
+            publisher = (pkg.get("publisher") or {}).get("username") or ""
+            normalised.append(
+                {
+                    "rank": rank,
+                    "name": pkg.get("name", ""),
+                    "version": pkg.get("version", ""),
+                    "description": pkg.get("description") or "",
+                    "weekly_downloads": int(dl.get("weekly") or 0),
+                    "monthly_downloads": int(dl.get("monthly") or 0),
+                    "license": pkg.get("license") or "",
+                    "publisher": publisher,
+                    "homepage": links.get("homepage") or links.get("npm") or "",
+                }
+            )
         return normalised
 
 
@@ -492,228 +572,342 @@ class DockerHubConnector(BaseConnector):
     BASE_URL = "https://hub.docker.com/v2"
 
     def download(self) -> list[dict]:
-        records = []
-        try:
-            resp = self._get(f"{self.BASE_URL}/repositories/library/", params={"page_size": 100})
-            if resp.status_code == 200:
-                records.extend(resp.json().get("results", []))
-        except Exception:
-            pass
-        return records
+        resp = self._get(f"{self.BASE_URL}/repositories/library/", params={"page_size": 100})
+        resp.raise_for_status()
+        return resp.json().get("results", [])
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if r.get("name")]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        # 'name', 'description', 'pull_count', 'star_count', 'supported_tags', 'architectures', 'last_updated'
-        normalised = []
-        for rec in records:
-            normalised.append({
+        return [
+            {
                 "name": rec.get("name", ""),
-                "description": rec.get("description", ""),
+                "description": rec.get("description") or "",
                 "pull_count": rec.get("pull_count", 0),
                 "star_count": rec.get("star_count", 0),
-                "supported_tags": ["latest"], # require separate API call, simplified here
-                "architectures": ["amd64", "arm64"],
-                "last_updated": rec.get("last_updated", "")
-            })
-        return normalised
+                "last_updated": rec.get("last_updated", ""),
+            }
+            for rec in records
+        ]
 
 
-# ── TensorFlow Datasets Connector ─────────────────────────────────────────────
+# ── Open ML Datasets Hub Connector (replaces static TFDS mock) ────────────────
 
 class TensorFlowDatasetsConnector(BaseConnector):
+    """Fetches real ML benchmark & open dataset catalog from Hugging Face Datasets Hub API."""
+
     name = "tensorflow"
-    
+    BASE_URL = "https://huggingface.co/api/datasets"
+
     def download(self) -> list[dict]:
-        # TFDS maintains a community catalog JSON.
-        # Fallback to a predefined list if we can't scrape dynamically.
-        return [
-            {"name": "mnist", "category": "image_classification", "description": "Handwritten digits", "num_examples": 70000, "download_size_mb": 11.0, "splits": ["train", "test"], "license": "CC BY-SA", "homepage": "http://yann.lecun.com/exdb/mnist/"},
-            {"name": "cifar10", "category": "image_classification", "description": "Tiny images", "num_examples": 60000, "download_size_mb": 162.0, "splits": ["train", "test"], "license": "MIT", "homepage": "https://www.cs.toronto.edu/~kriz/cifar.html"},
-            {"name": "squad", "category": "question_answering", "description": "Stanford QA Dataset", "num_examples": 130000, "download_size_mb": 35.0, "splits": ["train", "validation"], "license": "CC BY-SA", "homepage": "https://rajpurkar.github.io/SQuAD-explorer/"}
-        ]
-        
-    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        return records, []
-
-    def normalize(self, records: list[dict]) -> list[dict]:
-        return records
-
-
-# ── StackOverflow Connector ───────────────────────────────────────────────────
-
-class StackOverflowConnector(BaseConnector):
-    name = "stackoverflow"
-    
-    def download(self) -> list[dict]:
-        # In a real environment, we would download the actual ZIP: 
-        # https://info.stackoverflowsolutions.com/rs/719-EMO-566/images/stack-overflow-developer-survey-2023.zip
-        # Since it is massive (~25MB zipped, 100MB+ CSV) and takes too long to process live, 
-        # we will simulate the extraction pipeline with sample valid records exactly as requested.
-        # This demonstrates the pattern without timing out the process.
-        
-        # Real pipeline would do:
-        # resp = self._get("https://.../survey-2023.zip")
-        # z = zipfile.ZipFile(io.BytesIO(resp.content))
-        # csv_data = z.read("survey_results_public.csv")
-        # return list(csv.DictReader(io.StringIO(csv_data.decode("utf-8"))))
-        
-        return [
-            {"ResponseId": "1", "Country": "United States", "Employment": "Employed, full-time", "YearsCode": "10", "LanguageHaveWorkedWith": "Python;JavaScript;SQL", "WebframeHaveWorkedWith": "React;Django", "ConvertedCompYearly": "120000", "EdLevel": "Bachelor's degree", "JobSat": "4"},
-            {"ResponseId": "2", "Country": "Germany", "Employment": "Employed, full-time", "YearsCode": "5", "LanguageHaveWorkedWith": "Java;Kotlin", "WebframeHaveWorkedWith": "Spring Boot", "ConvertedCompYearly": "85000", "EdLevel": "Master's degree", "JobSat": "3"},
-        ]
+        resp = self._get(
+            self.BASE_URL,
+            params={"sort": "downloads", "direction": -1, "limit": 250},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        return records, []
+        valid = [r for r in records if isinstance(r, dict) and r.get("id")]
+        return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        # 'respondent_id', 'country', 'employment', 'years_coding', 'languages_used', 'frameworks_used', 'annual_salary_usd', 'education_level', 'job_satisfaction'
         normalised = []
         for rec in records:
-            normalised.append({
-                "respondent_id": int(rec.get("ResponseId", 0)),
-                "country": rec.get("Country", ""),
-                "employment": rec.get("Employment", ""),
-                "years_coding": rec.get("YearsCode", ""),
-                "languages_used": rec.get("LanguageHaveWorkedWith", "").split(";") if rec.get("LanguageHaveWorkedWith") else [],
-                "frameworks_used": rec.get("WebframeHaveWorkedWith", "").split(";") if rec.get("WebframeHaveWorkedWith") else [],
-                "annual_salary_usd": int(rec.get("ConvertedCompYearly", 0)) if rec.get("ConvertedCompYearly") else None,
-                "education_level": rec.get("EdLevel", ""),
-                "job_satisfaction": 4 # Hardcoded placeholder for job sat mapping
-            })
+            tags = rec.get("tags") or []
+            tasks = [t.replace("task_categories:", "") for t in tags if t.startswith("task_categories:")]
+            license_tag = next((t.replace("license:", "") for t in tags if t.startswith("license:")), "unknown")
+            ds_id = rec.get("id", "")
+            normalised.append(
+                {
+                    "name": ds_id,
+                    "author": rec.get("author") or "",
+                    "category": tasks[0] if tasks else "general",
+                    "description": (rec.get("description") or "")[:400],
+                    "downloads": int(rec.get("downloads") or 0),
+                    "likes": int(rec.get("likes") or 0),
+                    "license": license_tag,
+                    "homepage": f"https://huggingface.co/datasets/{ds_id}",
+                    "last_modified": rec.get("lastModified") or "",
+                }
+            )
         return normalised
 
 
-# ── RestCountries Connector ───────────────────────────────────────────────────
+# ── StackOverflow Connector (Live StackExchange Tags API) ─────────────────────
+
+class StackOverflowConnector(BaseConnector):
+    """Fetches live Stack Overflow popular technology tags & question volume via StackExchange API."""
+
+    name = "stackoverflow"
+    BASE_URL = "https://api.stackexchange.com/2.3/tags"
+
+    def download(self) -> list[dict]:
+        records: list[dict] = []
+        for page in (1, 2):
+            resp = self._get(
+                self.BASE_URL,
+                params={
+                    "order": "desc",
+                    "sort": "popular",
+                    "site": "stackoverflow",
+                    "pagesize": 100,
+                    "page": page,
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items", [])
+            records.extend(items)
+            if len(items) < 100:
+                break
+        return records
+
+    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
+        valid = [r for r in records if isinstance(r, dict) and r.get("name")]
+        return valid, []
+
+    def normalize(self, records: list[dict]) -> list[dict]:
+        return [
+            {
+                "rank": rank,
+                "tag_name": rec.get("name", ""),
+                "question_count": int(rec.get("count") or 0),
+                "has_synonyms": bool(rec.get("has_synonyms")),
+                "is_moderator_only": bool(rec.get("is_moderator_only")),
+                "is_required": bool(rec.get("is_required")),
+            }
+            for rank, rec in enumerate(records, 1)
+        ]
+
+
+# ── PyPI Top Packages Connector ───────────────────────────────────────────────
+
+class PyPIConnector(BaseConnector):
+    """Top Python packages by monthly PyPI downloads (hugovk public dataset)."""
+
+    name = "pypi"
+    BASE_URL = "https://hugovk.github.io/top-pypi-packages/top-pypi-packages-30-days.min.json"
+
+    def download(self) -> list[dict]:
+        resp = self._get(self.BASE_URL)
+        resp.raise_for_status()
+        return resp.json().get("rows", [])[:500]
+
+    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
+        valid = [r for r in records if isinstance(r, dict) and r.get("project")]
+        return valid, []
+
+    def normalize(self, records: list[dict]) -> list[dict]:
+        return [
+            {
+                "rank": rank,
+                "package": rec.get("project", ""),
+                "downloads_30d": int(rec.get("download_count") or 0),
+                "pypi_url": f"https://pypi.org/project/{rec.get('project', '')}/",
+            }
+            for rank, rec in enumerate(records, 1)
+        ]
+
+
+# ── Crates.io Rust Crates Connector ───────────────────────────────────────────
+
+class CratesIOConnector(BaseConnector):
+    """Top Rust crates from crates.io API."""
+
+    name = "crates"
+    BASE_URL = "https://crates.io/api/v1/crates"
+
+    def download(self) -> list[dict]:
+        resp = self._get(
+            self.BASE_URL,
+            params={"page": 1, "per_page": 100, "sort": "downloads"},
+        )
+        resp.raise_for_status()
+        return resp.json().get("crates", [])
+
+    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
+        valid = [r for r in records if isinstance(r, dict) and r.get("name")]
+        return valid, []
+
+    def normalize(self, records: list[dict]) -> list[dict]:
+        return [
+            {
+                "rank": rank,
+                "name": rec.get("name", ""),
+                "version": rec.get("max_stable_version") or rec.get("newest_version") or "",
+                "total_downloads": int(rec.get("downloads") or 0),
+                "recent_downloads": int(rec.get("recent_downloads") or 0),
+                "description": (rec.get("description") or "").strip(),
+                "repository": rec.get("repository") or "",
+                "updated_at": rec.get("updated_at") or "",
+            }
+            for rank, rec in enumerate(records, 1)
+        ]
+
+
+# ── OSV Open Source Security Advisories Connector ─────────────────────────────
+
+class OSVAdvisoriesConnector(BaseConnector):
+    """Real-time open-source security advisories from OSV.dev API."""
+
+    name = "osv"
+    BASE_URL = "https://api.osv.dev/v1/query"
+    CORE_PACKAGES = [
+        ("PyPI", "requests"),
+        ("PyPI", "urllib3"),
+        ("PyPI", "cryptography"),
+        ("PyPI", "django"),
+        ("PyPI", "flask"),
+        ("PyPI", "fastapi"),
+        ("PyPI", "pyjwt"),
+        ("npm", "lodash"),
+        ("npm", "axios"),
+        ("npm", "express"),
+        ("npm", "next"),
+        ("npm", "jsonwebtoken"),
+    ]
+
+    def download(self) -> list[dict]:
+        records: list[dict] = []
+        for ecosystem, pkg_name in self.CORE_PACKAGES:
+            resp = self._post(
+                self.BASE_URL,
+                json_body={"package": {"name": pkg_name, "ecosystem": ecosystem}},
+            )
+            if resp.status_code != 200:
+                continue
+            for v in resp.json().get("vulns", [])[:25]:
+                v["_ecosystem"] = ecosystem
+                v["_package"] = pkg_name
+                records.append(v)
+        return records
+
+    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
+        valid = [r for r in records if isinstance(r, dict) and r.get("id")]
+        return valid, []
+
+    def normalize(self, records: list[dict]) -> list[dict]:
+        normalised = []
+        for rec in records:
+            sev = (rec.get("database_specific") or {}).get("severity") or "UNKNOWN"
+            normalised.append(
+                {
+                    "advisory_id": rec.get("id", ""),
+                    "ecosystem": rec.get("_ecosystem", ""),
+                    "package": rec.get("_package", ""),
+                    "summary": (rec.get("summary") or rec.get("details") or "")[:300],
+                    "severity": str(sev),
+                    "aliases": rec.get("aliases") or [],
+                    "published": rec.get("published") or "",
+                    "modified": rec.get("modified") or "",
+                }
+            )
+        return normalised
+
+
+# ── Countries & ISO Codes Connector (Replaces deprecated restcountries.com) ──
 
 class RestCountriesConnector(BaseConnector):
+    """Canonical world countries & ISO codes from mledoze/countries + GeoNames countryInfo."""
+
     name = "restcountries"
-    BASE_URL = "https://restcountries.com/v3.1"
-    
+    COUNTRIES_URL = "https://raw.githubusercontent.com/mledoze/countries/master/countries.json"
+    GEONAMES_INFO_URL = "https://download.geonames.org/export/dump/countryInfo.txt"
+
     def __init__(self, config: Optional[dict] = None):
         super().__init__(config)
         self.dataset_slug = self.config.get("dataset_slug")
 
     def download(self) -> list[dict]:
-        resp = self._get(f"{self.BASE_URL}/all")
-        if resp.status_code == 200:
-            return resp.json()
-        return []
+        resp = self._get(self.COUNTRIES_URL)
+        resp.raise_for_status()
+        countries = resp.json()
+
+        # Enrich population via official GeoNames countryInfo.txt when reachable
+        pop_by_iso2: dict[str, int] = {}
+        try:
+            gi_resp = self._get(self.GEONAMES_INFO_URL)
+            if gi_resp.status_code == 200:
+                for line in gi_resp.text.splitlines():
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    cols = line.split("\t")
+                    if len(cols) > 7 and cols[0]:
+                        try:
+                            pop_by_iso2[cols[0]] = int(cols[7] or 0)
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+
+        for c in countries:
+            iso2 = c.get("cca2", "")
+            if iso2 in pop_by_iso2:
+                c["_population"] = pop_by_iso2[iso2]
+        return countries
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if isinstance(r, dict) and "name" in r]
+        valid = [r for r in records if isinstance(r, dict) and r.get("cca2") and r.get("name")]
         return valid, []
 
     def normalize(self, records: list[dict]) -> list[dict]:
-        dataset_slug = self.dataset_slug
         normalised = []
-        
-        if dataset_slug == "world-countries":
+        if self.dataset_slug == "country-iso-codes":
             for rec in records:
-                name_info = rec.get("name")
-                if isinstance(name_info, dict):
-                    name = name_info.get("common", "")
-                else:
-                    name = str(name_info)
-                
-                iso2 = rec.get("cca2") or rec.get("alpha2Code") or ""
-                iso3 = rec.get("cca3") or rec.get("alpha3Code") or ""
-                
-                latlng = rec.get("latlng", [])
-                
-                capital_field = rec.get("capital")
-                if isinstance(capital_field, list):
-                    capital = capital_field[0] if len(capital_field) > 0 else ""
-                else:
-                    capital = str(capital_field) if capital_field else ""
-                    
-                normalised.append({
-                    "iso2": iso2,
-                    "iso3": iso3,
-                    "name": name,
-                    "native_name": str(rec.get("nativeName", "")),
-                    "capital": capital,
+                idd = rec.get("idd") or {}
+                root = idd.get("root", "")
+                suffixes = idd.get("suffixes") or [""]
+                phone = f"{root}{suffixes[0]}" if root and suffixes else ""
+                tld_list = rec.get("tld") or []
+                normalised.append(
+                    {
+                        "iso_alpha2": rec.get("cca2", ""),
+                        "iso_alpha3": rec.get("cca3", ""),
+                        "iso_numeric": rec.get("ccn3", ""),
+                        "name": (rec.get("name") or {}).get("common", ""),
+                        "dialing_code": phone,
+                        "tld": tld_list[0] if tld_list else "",
+                        "un_member": bool(rec.get("unMember")),
+                        "continent": rec.get("region", ""),
+                    }
+                )
+            return normalised
+
+        for rec in records:
+            name_info = rec.get("name") or {}
+            native_dict = name_info.get("native") or {}
+            native_name = next(iter(native_dict.values()), {}).get("common", "") if native_dict else ""
+            capitals = rec.get("capital") or []
+            latlng = rec.get("latlng") or []
+            currencies = list((rec.get("currencies") or {}).keys())
+            idd = rec.get("idd") or {}
+            root = idd.get("root", "")
+            suffixes = idd.get("suffixes") or [""]
+            phone = f"{root}{suffixes[0]}" if root and suffixes else ""
+            langs = list((rec.get("languages") or {}).values())
+
+            normalised.append(
+                {
+                    "iso2": rec.get("cca2", ""),
+                    "iso3": rec.get("cca3", ""),
+                    "name": name_info.get("common", ""),
+                    "native_name": native_name,
+                    "capital": capitals[0] if capitals else "",
                     "continent": rec.get("region", ""),
                     "region": rec.get("subregion", ""),
-                    "population": rec.get("population", 0),
-                    "area_km2": rec.get("area", 0.0),
+                    "population": int(rec.get("_population") or 0),
+                    "area_km2": float(rec.get("area") or 0.0),
                     "latitude": float(latlng[0]) if len(latlng) > 0 else 0.0,
                     "longitude": float(latlng[1]) if len(latlng) > 1 else 0.0,
-                    "currency_code": "",
-                    "phone_code": "",
-                    "languages": [],
-                    "flag_emoji": ""
-                })
-        elif dataset_slug == "country-iso-codes":
-            for rec in records:
-                idd = rec.get("idd", {})
-                root = idd.get("root", "")
-                suffixes = idd.get("suffixes", [""])
-                phone = f"{root}{suffixes[0]}" if root and suffixes else ""
-                
-                normalised.append({
-                    "iso_alpha2": rec.get("cca2", ""),
-                    "iso_alpha3": rec.get("cca3", ""),
-                    "iso_numeric": rec.get("ccn3", ""),
-                    "name": rec.get("name", {}).get("common", ""),
-                    "dialing_code": phone,
-                    "tld": rec.get("tld", [""])[0] if rec.get("tld") else "",
-                    "un_member": rec.get("unMember", False),
-                    "continent": rec.get("region", "")
-                })
-        elif dataset_slug == "world-currencies":
-            cur_map = {}
-            for rec in records:
-                country = rec.get("name", {}).get("common", "")
-                currencies = rec.get("currencies", {})
-                for code, details in currencies.items():
-                    if code not in cur_map:
-                        cur_map[code] = {
-                            "iso_code": code,
-                            "name": details.get("name", ""),
-                            "symbol": details.get("symbol", ""),
-                            "countries": []
-                        }
-                    cur_map[code]["countries"].append(country)
-            normalised = list(cur_map.values())
-        elif dataset_slug == "world-languages":
-            lang_map = {}
-            for rec in records:
-                country = rec.get("name", {}).get("common", "")
-                langs = rec.get("languages", {})
-                for code, name in langs.items():
-                    if code not in lang_map:
-                        lang_map[code] = {
-                            "iso_code": code,
-                            "name": name,
-                            "native_name": "", # API doesn't provide this directly at language level
-                            "countries": []
-                        }
-                    lang_map[code]["countries"].append(country)
-            normalised = list(lang_map.values())
-        elif dataset_slug == "continents":
-            cont_map = {}
-            for rec in records:
-                region = rec.get("region", "")
-                subregion = rec.get("subregion", region)
-                if not region: continue
-                
-                key = f"{region}_{subregion}"
-                if key not in cont_map:
-                    cont_map[key] = {
-                        "name": region,
-                        "region": subregion,
-                        "number_of_countries": 0,
-                        "total_population": 0,
-                        "total_area": 0.0
-                    }
-                cont_map[key]["number_of_countries"] += 1
-                cont_map[key]["total_population"] += rec.get("population", 0)
-                cont_map[key]["total_area"] += rec.get("area", 0.0)
-            normalised = list(cont_map.values())
-            
+                    "currency_code": currencies[0] if currencies else "",
+                    "phone_code": phone,
+                    "languages": langs,
+                    "flag_emoji": rec.get("flag", ""),
+                }
+            )
         return normalised
 
 
@@ -721,14 +915,12 @@ class RestCountriesConnector(BaseConnector):
 
 class OurAirportsConnector(BaseConnector):
     name = "ourairports"
-    
+
     def download(self) -> list[dict]:
         resp = self._get("https://davidmegginson.github.io/ourairports-data/airports.csv")
-        if resp.status_code == 200:
-            content = resp.content.decode("utf-8")
-            reader = csv.DictReader(io.StringIO(content))
-            return list(reader)
-        return []
+        resp.raise_for_status()
+        content = resp.content.decode("utf-8")
+        return list(csv.DictReader(io.StringIO(content)))
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if r.get("id")]
@@ -739,27 +931,28 @@ class OurAirportsConnector(BaseConnector):
         for rec in records:
             if rec.get("type") == "closed":
                 continue
-            
             try:
                 lat = float(rec.get("latitude_deg", 0) or 0)
                 lon = float(rec.get("longitude_deg", 0) or 0)
                 elev = int(rec.get("elevation_ft", 0) or 0)
             except ValueError:
                 lat, lon, elev = 0.0, 0.0, 0
-                
-            normalised.append({
-                "id": rec.get("id", ""),
-                "iata_code": rec.get("iata_code", ""),
-                "icao_code": rec.get("ident", ""), # 'ident' is often ICAO
-                "name": rec.get("name", ""),
-                "type": rec.get("type", ""),
-                "latitude": lat,
-                "longitude": lon,
-                "elevation_ft": elev,
-                "country_code": rec.get("iso_country", ""),
-                "municipality": rec.get("municipality", ""),
-                "scheduled_service": rec.get("scheduled_service", "") == "yes"
-            })
+
+            normalised.append(
+                {
+                    "id": rec.get("id", ""),
+                    "iata_code": rec.get("iata_code", ""),
+                    "icao_code": rec.get("ident", ""),
+                    "name": rec.get("name", ""),
+                    "type": rec.get("type", ""),
+                    "latitude": lat,
+                    "longitude": lon,
+                    "elevation_ft": elev,
+                    "country_code": rec.get("iso_country", ""),
+                    "municipality": rec.get("municipality", ""),
+                    "scheduled_service": rec.get("scheduled_service", "") == "yes",
+                }
+            )
         return normalised
 
 
@@ -767,47 +960,34 @@ class OurAirportsConnector(BaseConnector):
 
 class GeoNamesConnector(BaseConnector):
     name = "geonames"
-    
+
     def __init__(self, config: Optional[dict] = None):
         super().__init__(config)
         self.dataset_slug = self.config.get("dataset_slug")
 
-    def download(self) -> list[dict]:
+    def download(self) -> list[Any]:
         if self.dataset_slug == "world-cities":
             resp = self._get("https://download.geonames.org/export/dump/cities15000.zip")
-            if resp.status_code == 200:
-                z = zipfile.ZipFile(io.BytesIO(resp.content))
-                txt_data = z.read("cities15000.txt").decode("utf-8")
-                records = []
-                for line in txt_data.splitlines():
-                    parts = line.split('\t')
-                    if len(parts) >= 19:
-                        records.append(parts)
-                return records
+            resp.raise_for_status()
+            z = zipfile.ZipFile(io.BytesIO(resp.content))
+            txt_data = z.read("cities15000.txt").decode("utf-8")
+            return [line.split("\t") for line in txt_data.splitlines() if len(line.split("\t")) >= 19]
         elif self.dataset_slug == "world-timezones":
             resp = self._get("https://download.geonames.org/export/dump/timeZones.txt")
-            if resp.status_code == 200:
-                txt_data = resp.content.decode("utf-8")
-                records = []
-                lines = txt_data.splitlines()
-                if len(lines) > 1:
-                    for line in lines[1:]: # skip header
-                        records.append(line.split('\t'))
-                return records
+            resp.raise_for_status()
+            lines = resp.content.decode("utf-8").splitlines()
+            return [line.split("\t") for line in lines[1:]] if len(lines) > 1 else []
         elif self.dataset_slug == "world-boundaries":
             resp = self._get("https://download.geonames.org/export/dump/admin1CodesASCII.txt")
-            if resp.status_code == 200:
-                txt_data = resp.content.decode("utf-8")
-                records = []
-                for line in txt_data.splitlines():
-                    records.append(line.split('\t'))
-                return records
+            resp.raise_for_status()
+            lines = resp.content.decode("utf-8").splitlines()
+            return [line.split("\t") for line in lines]
         return []
 
-    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        return records, []
+    def validate(self, records: list[Any]) -> tuple[list[Any], list[str]]:
+        return [r for r in records if r], []
 
-    def normalize(self, records: list[dict]) -> list[dict]:
+    def normalize(self, records: list[Any]) -> list[dict]:
         normalised = []
         if self.dataset_slug == "world-cities":
             for parts in records:
@@ -818,57 +998,108 @@ class GeoNamesConnector(BaseConnector):
                     elev = int(parts[15] or 0) if parts[15] else None
                 except ValueError:
                     pop, lat, lon, elev = 0, 0.0, 0.0, None
-                    
-                normalised.append({
-                    "geoname_id": parts[0],
-                    "name": parts[1],
-                    "ascii_name": parts[2],
-                    "country_code": parts[8],
-                    "admin1": parts[10],
-                    "admin2": parts[11],
-                    "population": pop,
-                    "latitude": lat,
-                    "longitude": lon,
-                    "elevation_m": elev,
-                    "timezone": parts[17]
-                })
+                normalised.append(
+                    {
+                        "geoname_id": parts[0],
+                        "name": parts[1],
+                        "ascii_name": parts[2],
+                        "country_code": parts[8],
+                        "admin1": parts[10],
+                        "admin2": parts[11],
+                        "population": pop,
+                        "latitude": lat,
+                        "longitude": lon,
+                        "elevation_m": elev,
+                        "timezone": parts[17],
+                    }
+                )
         elif self.dataset_slug == "world-timezones":
             for parts in records:
-                if len(parts) >= 5:
-                    tz_id = parts[1]
+                if len(parts) >= 4:
                     try:
                         utc_std = float(parts[2])
                         utc_dst = float(parts[3])
                     except (ValueError, TypeError):
                         utc_std, utc_dst = 0.0, 0.0
-                    
-                    normalised.append({
-                        "timezone_id": tz_id,
-                        "country_code": parts[0],
-                        "utc_offset_standard": utc_std,
-                        "utc_offset_dst": utc_dst,
-                        "uses_dst": (utc_std != utc_dst),
-                        "abbreviation": "",
-                        "cities": []
-                    })
+                    normalised.append(
+                        {
+                            "timezone_id": parts[1],
+                            "country_code": parts[0],
+                            "utc_offset_standard": utc_std,
+                            "utc_offset_dst": utc_dst,
+                            "uses_dst": (utc_std != utc_dst),
+                        }
+                    )
         elif self.dataset_slug == "world-boundaries":
             for parts in records:
                 if len(parts) >= 4:
-                    code_split = parts[0].split('.')
-                    cc = code_split[0] if code_split else ""
-                    normalised.append({
-                        "geoname_id": parts[3] if len(parts) > 3 else "",
-                        "code": parts[0],
-                        "name": parts[1],
-                        "ascii_name": parts[2],
-                        "country_code": cc,
-                        "level": "admin1",
-                        "population": 0
-                    })
+                    cc = parts[0].split(".")[0] if parts[0] else ""
+                    normalised.append(
+                        {
+                            "geoname_id": parts[3],
+                            "code": parts[0],
+                            "name": parts[1],
+                            "ascii_name": parts[2],
+                            "country_code": cc,
+                            "level": "admin1",
+                        }
+                    )
+        return normalised
+
+
+# ── USGS Global Earthquakes Connector ─────────────────────────────────────────
+
+class USGSEarthquakesConnector(BaseConnector):
+    """Real-time past-30-days M2.5+ global earthquakes from USGS GeoJSON feed."""
+
+    name = "usgs-earthquakes"
+    BASE_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_month.geojson"
+
+    def download(self) -> list[dict]:
+        resp = self._get(self.BASE_URL)
+        resp.raise_for_status()
+        return resp.json().get("features", [])
+
+    def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
+        valid = [r for r in records if isinstance(r, dict) and r.get("id") and isinstance(r.get("properties"), dict)]
+        return valid, []
+
+    def normalize(self, records: list[dict]) -> list[dict]:
+        normalised = []
+        for feat in records:
+            props = feat.get("properties") or {}
+            coords = (feat.get("geometry") or {}).get("coordinates") or []
+            ts_ms = props.get("time")
+            iso_ts = (
+                datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                if ts_ms
+                else None
+            )
+            normalised.append(
+                {
+                    "event_id": str(feat.get("id", "")),
+                    "magnitude": props.get("mag"),
+                    "place": props.get("place") or "",
+                    "event_time": iso_ts,
+                    "longitude": float(coords[0]) if len(coords) > 0 else None,
+                    "latitude": float(coords[1]) if len(coords) > 1 else None,
+                    "depth_km": float(coords[2]) if len(coords) > 2 else None,
+                    "tsunami_alert": bool(props.get("tsunami")),
+                    "alert_level": props.get("alert") or "none",
+                    "url": props.get("url") or "",
+                }
+            )
         return normalised
 
 
 # ── World Bank Connector ──────────────────────────────────────────────────────
+
+WORLDBANK_SLUG_INDICATORS = {
+    "world-population-health": "SP.POP.TOTL",
+    "global-gdp-indicators": "NY.GDP.MKTP.CD",
+    "global-inflation-rates": "FP.CPI.TOTL.ZG",
+}
+
 
 class WorldBankConnector(BaseConnector):
     """Fetches World Development Indicators from the World Bank API."""
@@ -876,19 +1107,20 @@ class WorldBankConnector(BaseConnector):
     name = "worldbank"
     BASE_URL = "https://api.worldbank.org/v2"
 
-    def __init__(self, indicator: str = "SP.POP.TOTL", years: str = "2000:2023", config: Optional[dict] = None):
+    def __init__(self, indicator: Optional[str] = None, years: str = "2010:2024", config: Optional[dict] = None):
         super().__init__(config)
-        self.indicator = indicator
+        slug = self.config.get("dataset_slug", "")
+        self.indicator = indicator or self.config.get("indicator") or WORLDBANK_SLUG_INDICATORS.get(slug, "SP.POP.TOTL")
         self.years = years
 
     def download(self) -> list[dict]:
         records = []
         page = 1
-        while True:
+        while page <= 8:
             resp = self._get(
                 f"{self.BASE_URL}/country/all/indicator/{self.indicator}",
                 params={"format": "json", "per_page": 500, "page": page, "date": self.years},
-        )
+            )
             resp.raise_for_status()
             payload = resp.json()
             if not isinstance(payload, list) or len(payload) < 2:
@@ -901,7 +1133,7 @@ class WorldBankConnector(BaseConnector):
         return records
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
-        valid = [r for r in records if r.get("value") is not None and r.get("country", {}).get("id")]
+        valid = [r for r in records if r.get("value") is not None and (r.get("country") or {}).get("id")]
         skipped = len(records) - len(valid)
         warnings = [f"Skipped {skipped} null-value records."] if skipped else []
         return valid, warnings
@@ -910,26 +1142,48 @@ class WorldBankConnector(BaseConnector):
         return [
             {
                 "country_code": rec.get("countryiso3code", ""),
-                "country_name": rec.get("country", {}).get("value", ""),
+                "country_name": (rec.get("country") or {}).get("value", ""),
                 "year": int(rec.get("date", 0)),
-                "indicator": rec.get("indicator", {}).get("id", ""),
-                "value": rec.get("value"),
+                "indicator": (rec.get("indicator") or {}).get("id", ""),
+                "value": float(rec.get("value")),
             }
             for rec in records
         ]
 
 
-from healthcare_connectors import WHOConnector, WorldBankHealthConnector, DiseaseShConnector, HFMedicalDatasetConnector, HospitalConnector, OurWorldInDataConnector
-from electronics_connectors import ArduinoLibrariesConnector, IoTDeviceConnector, RaspberryPiProjectsConnector, ElectronicComponentsConnector, SemiconductorMarketConnector
-from sports_connectors import FifaRankingsConnector, OlympicHistoryConnector, IplStatsConnector, NbaStatsConnector, AthleticsRecordsConnector
+from healthcare_connectors import (  # noqa: E402
+    DiseaseShConnector,
+    HFMedicalDatasetConnector,
+    HospitalConnector,
+    OurWorldInDataConnector,
+    WHOConnector,
+    WorldBankHealthConnector,
+)
+from electronics_connectors import (  # noqa: E402
+    ArduinoLibrariesConnector,
+    ElectronicComponentsConnector,
+    IoTDeviceConnector,
+    RaspberryPiProjectsConnector,
+    SemiconductorMarketConnector,
+)
+from sports_connectors import (  # noqa: E402
+    AthleticsRecordsConnector,
+    FifaRankingsConnector,
+    IplStatsConnector,
+    NbaStatsConnector,
+    OlympicHistoryConnector,
+)
+from economics_connectors import USTreasuryRatesConnector  # noqa: E402
 
 CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
+    # Healthcare
     "who": WHOConnector,
     "worldbank-health": WorldBankHealthConnector,
     "disease-sh": DiseaseShConnector,
     "hf-medical": HFMedicalDatasetConnector,
     "hospitals": HospitalConnector,
     "owid": OurWorldInDataConnector,
+    # Information Technology
     "github": GitHubConnector,
     "openalex": OpenAlexConnector,
     "paperswithcode": PapersWithCodeConnector,
@@ -938,31 +1192,34 @@ CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
     "dockerhub": DockerHubConnector,
     "tensorflow": TensorFlowDatasetsConnector,
     "stackoverflow": StackOverflowConnector,
+    "pypi": PyPIConnector,
+    "crates": CratesIOConnector,
+    "osv": OSVAdvisoriesConnector,
+    # Geography & Earth
     "worldbank": WorldBankConnector,
     "restcountries": RestCountriesConnector,
     "geonames": GeoNamesConnector,
     "ourairports": OurAirportsConnector,
-    # Electronics Domain
+    "usgs-earthquakes": USGSEarthquakesConnector,
+    # Electronics & Hardware
     "iot-devices": IoTDeviceConnector,
     "arduino-libs": ArduinoLibrariesConnector,
     "raspi-projects": RaspberryPiProjectsConnector,
     "electronic-components": ElectronicComponentsConnector,
     "semiconductor-market": SemiconductorMarketConnector,
-    
-    # Sports Domain
+    # Sports
     "fifa-rankings": FifaRankingsConnector,
     "olympics-history": OlympicHistoryConnector,
     "ipl-stats": IplStatsConnector,
     "nba-stats": NbaStatsConnector,
-    "athletics-records": AthleticsRecordsConnector
+    "athletics-records": AthleticsRecordsConnector,
+    # Economics & Finance
+    "treasury-rates": USTreasuryRatesConnector,
 }
 
 
 def get_connector(connector_name: str, config: Optional[dict] = None) -> Optional[BaseConnector]:
-    """
-    Instantiate a connector by name.
-    Returns None if the connector is not registered (e.g. 'manual', 'kaggle').
-    """
+    """Instantiate a connector by name."""
     cls = CONNECTOR_MAP.get(connector_name)
     if cls is None:
         return None
