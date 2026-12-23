@@ -1974,6 +1974,17 @@ def get_dataset_data(
             ds.version,
             expected_hash=ds.integrity_hash,
         )
+        # In Desktop App mode without developer cloud keys, fetch public source on-demand into user's local cache
+        if not local_path and settings.DESKTOP_MODE and not storage_manager.ordered_providers():
+            from acquisition import run_acquisition
+            if run_acquisition(ds.slug):
+                db.refresh(ds)
+                local_path = storage_manager.download_dataset(
+                    ds.category,
+                    ds.slug,
+                    ds.version,
+                    expected_hash=ds.integrity_hash,
+                )
         if not local_path:
             raise HTTPException(status_code=503, detail="Dataset temporarily unavailable from registry.")
 

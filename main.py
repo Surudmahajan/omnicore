@@ -236,6 +236,7 @@ def health():
         "version": settings.APP_VERSION,
         "database": "connected" if db_healthy else "error",
         "datasets": dataset_count,
+        "desktop_mode": settings.DESKTOP_MODE,
     }
 
 

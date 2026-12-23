@@ -7,8 +7,12 @@ login/CAPTCHA/paywall refusal, AI/CSS schema extraction, Parquet serialization v
 import ipaddress
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import shutil
 import socket
+import subprocess
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
@@ -383,6 +387,75 @@ def _extract_semantic_fallback(soup: BeautifulSoup) -> list[dict]:
     return records
 
 
+def _find_local_browser() -> Optional[str]:
+    """Locate an installed Chromium-based browser on the user's PC for Desktop-only JS rendering."""
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def _render_dynamic_dom(url: str) -> str:
+    """
+    Desktop-only headless DOM renderer using the user's local browser RAM.
+    Respects SSRF checks and robots.txt (validated prior to call) and refuses challenge pages.
+    """
+    # 1. Try Playwright if installed locally
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(user_agent="OmniCoreDesktop/2.0 (Legal Public Extractor)")
+                page.goto(url, wait_until="networkidle", timeout=15000)
+                return page.content()
+            finally:
+                browser.close()
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning("Playwright dynamic render fallback to local browser CLI: %s", exc)
+
+    # 2. Fall back cleanly to system Edge / Chrome headless dump-dom (zero binary bloat)
+    browser_exe = _find_local_browser()
+    if not browser_exe:
+        raise ExtractionBlockedError(
+            status_code=422,
+            detail="No local Chromium/Edge browser found for dynamic rendering on this PC.",
+        )
+
+    cmd = [
+        browser_exe,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--virtual-time-budget=3500",
+        "--dump-dom",
+        url,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="Local dynamic page render timed out.")
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise HTTPException(status_code=422, detail="Could not render dynamic page locally.")
+    return proc.stdout[: settings.EXTRACTOR_MAX_BYTES]
+
+
 async def extract_from_url(
     url: str,
     extract_mode: str = "auto",
@@ -390,8 +463,26 @@ async def extract_from_url(
     selector_spec: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Safely fetch URL and extract structured records + inferred schema."""
-    content, content_type = safe_fetch_public_surface(url)
-    text = content.decode("utf-8", errors="replace")
+    if extract_mode == "desktop_dynamic":
+        if not settings.DESKTOP_MODE:
+            raise HTTPException(
+                status_code=400,
+                detail="Dynamic JS page extraction is disabled on cloud servers. Use the OmniCore PC Desktop App.",
+            )
+        safe_url = validate_public_http_url(url)
+        with httpx.Client(timeout=5.0, headers={"User-Agent": "OmniCoreBot/2.0"}) as client:
+            _check_robots_txt(client, safe_url)
+        text = _render_dynamic_dom(safe_url)
+        sample_lower = text[:8000].lower()
+        if any(marker in sample_lower for marker in _CHALLENGE_MARKERS):
+            raise ExtractionBlockedError(
+                status_code=422,
+                detail="Target page presents a CAPTCHA or bot-verification gate; OmniCore refuses anti-bot bypasses.",
+            )
+        content_type = "text/html"
+    else:
+        content, content_type = safe_fetch_public_surface(url)
+        text = content.decode("utf-8", errors="replace")
 
     records: list[dict] = []
     used_mode = extract_mode
@@ -429,20 +520,20 @@ async def extract_from_url(
                     used_mode = "css_ai"
                     resolved_spec = inferred
 
-        if not records and extract_mode in ("auto", "table"):
+        if not records and extract_mode in ("auto", "table", "desktop_dynamic"):
             records = _extract_html_tables(soup)
             if records:
-                used_mode = "table"
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "table"
 
-        if not records and extract_mode in ("auto", "json_ld"):
+        if not records and extract_mode in ("auto", "json_ld", "desktop_dynamic"):
             records = _extract_json_ld(soup)
             if records:
-                used_mode = "json_ld"
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "json_ld"
 
-        if not records and extract_mode == "auto":
+        if not records and extract_mode in ("auto", "desktop_dynamic"):
             records = _extract_semantic_fallback(soup)
             if records:
-                used_mode = "semantic"
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "semantic"
 
     cleaned = _clean_records(records)
     if not cleaned:
@@ -468,7 +559,7 @@ def _slugify(val: str) -> str:
 
 class ExtractPreviewRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
-    extract_mode: str = Field("auto", pattern="^(auto|json|table|rss_atom|json_ld|css_ai)$")
+    extract_mode: str = Field("auto", pattern="^(auto|json|table|rss_atom|json_ld|css_ai|desktop_dynamic)$")
     prompt: Optional[str] = Field(None, max_length=300)
     selector_spec: Optional[dict] = None
 
@@ -476,6 +567,20 @@ class ExtractPreviewRequest(BaseModel):
 class ExtractPublishRequest(ExtractPreviewRequest):
     name: str = Field(..., min_length=2, max_length=160)
     slug: Optional[str] = Field(None, min_length=2, max_length=80)
+
+
+@router.get("/capabilities")
+def extractor_capabilities():
+    """Report supported extraction modes (unlocks desktop_dynamic only inside PC App)."""
+    modes = ["auto", "json", "table", "rss_atom", "json_ld", "css_ai"]
+    if settings.DESKTOP_MODE:
+        modes.append("desktop_dynamic")
+    return success_response(
+        data={
+            "desktop_mode": settings.DESKTOP_MODE,
+            "supported_modes": modes,
+        }
+    )
 
 
 @router.post("/preview")

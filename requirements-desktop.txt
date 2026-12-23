@@ -1,0 +1,5 @@
+# Optional dependencies for packaging & running the OmniCore PC Desktop App
+# Kept separate from requirements.txt so headless cloud containers stay lightweight.
+pywebview>=5.0.0
+pillow>=10.0.0
+pyinstaller>=6.0.0

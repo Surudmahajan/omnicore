@@ -27,3 +27,8 @@ tests/test_cache/
 Thumbs.db
 .vscode/
 .idea/
+
+# Desktop Build Outputs
+build/
+dist/
+*.spec.bak

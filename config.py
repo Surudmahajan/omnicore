@@ -56,7 +56,9 @@ class Settings(BaseSettings):
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
     AI_COOLDOWN_SECONDS: int = 300
 
-    # ── URL-to-API Extractor & Quotas ────────────────────────────────────────
+    # ── URL-to-API Extractor & Desktop App Mode ──────────────────────────────
+    DESKTOP_MODE: bool = False
+    DESKTOP_REMOTE_API_URL: Optional[str] = None
     EXTRACTOR_MAX_BYTES: int = 3_145_728        # 3 MB max fetch size
     EXTRACTOR_TIMEOUT_SECONDS: float = 12.0
     FREE_CUSTOM_API_LIMIT: int = 3
