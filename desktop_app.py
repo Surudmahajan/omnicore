@@ -102,6 +102,24 @@ def _open_fallback_app_window(url: str) -> None:
     webbrowser.open(url)
 
 
+def _configure_frozen_streams(app_dir: Path) -> None:
+    """Redirect stdout/stderr to desktop.log when running console=False on Windows."""
+    app_dir.mkdir(parents=True, exist_ok=True)
+    log_path = app_dir / "desktop.log"
+    if sys.stdout is None or sys.stderr is None:
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        force=True,
+    )
+
+
 def main() -> None:
     # When frozen with PyInstaller, ensure working directory resolves to bundle dir
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -113,43 +131,52 @@ def main() -> None:
         os.chdir(backend_dir)
         sys.path.insert(0, str(backend_dir))
 
-    port = configure_desktop_environment()
-    base_url = f"http://127.0.0.1:{port}"
-
-    import uvicorn
-    from main import app
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    srv_thread = threading.Thread(target=server.run, daemon=True, name="omnicore-desktop-api")
-    srv_thread.start()
-
-    if not _wait_for_server(base_url, timeout_s=25.0):
-        logger.error("OmniCore local backend failed to start within 25s.")
-        sys.exit(1)
+    app_dir = get_app_data_dir()
+    _configure_frozen_streams(app_dir)
 
     try:
-        import webview
+        port = configure_desktop_environment(app_dir=app_dir)
+        base_url = f"http://127.0.0.1:{port}"
+        logger.info("Starting OmniCore Desktop on %s", base_url)
 
-        icon_candidate = Path("desktop/omnicore.ico")
-        kwargs = {
-            "title": "OmniCore — Developer Data Infrastructure",
-            "url": base_url,
-            "width": 1320,
-            "height": 860,
-            "min_size": (960, 640),
-        }
-        webview.create_window(**kwargs)
-        webview.start(icon=str(icon_candidate) if icon_candidate.exists() else None)
-    except Exception:
-        _open_fallback_app_window(base_url)
+        import uvicorn
+        from main import app
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
+        server = uvicorn.Server(config)
+        srv_thread = threading.Thread(target=server.run, daemon=True, name="omnicore-desktop-api")
+        srv_thread.start()
+
+        if not _wait_for_server(base_url, timeout_s=25.0):
+            logger.error("OmniCore local backend failed to start within 25s.")
+            sys.exit(1)
+
         try:
-            while srv_thread.is_alive():
-                time.sleep(1.0)
-        except KeyboardInterrupt:
-            pass
-    finally:
-        server.should_exit = True
+            import webview
+
+            icon_candidate = Path("desktop/omnicore.ico")
+            kwargs = {
+                "title": "OmniCore — Developer Data Infrastructure",
+                "url": base_url,
+                "width": 1320,
+                "height": 860,
+                "min_size": (960, 640),
+            }
+            webview.create_window(**kwargs)
+            webview.start(icon=str(icon_candidate) if icon_candidate.exists() else None)
+        except Exception as exc:
+            logger.warning("pywebview unavailable (%s); falling back to browser --app window.", exc)
+            _open_fallback_app_window(base_url)
+            try:
+                while srv_thread.is_alive():
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            server.should_exit = True
+    except Exception:
+        logger.exception("Fatal error starting OmniCore Desktop")
+        raise
 
 
 if __name__ == "__main__":

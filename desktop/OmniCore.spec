@@ -20,7 +20,6 @@ hiddenimports = [
     "uvicorn.loops.auto",
     "uvicorn.protocols.http.auto",
     "uvicorn.lifespan.on",
-    "passlib",
     "argon2",
     "bs4",
     "pyarrow.parquet",
