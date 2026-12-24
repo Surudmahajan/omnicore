@@ -1921,6 +1921,15 @@ DATASET_CATALOG = [
     },
 ]
 
+from phase4_catalog import (  # noqa: E402
+    PHASE4_CATALOG,
+    PHASE4_DOMAINS,
+    PHASE4_SOLUTION_PACKS,
+)
+
+SOLUTION_PACKS.extend(PHASE4_SOLUTION_PACKS)
+DATASET_CATALOG.extend(PHASE4_CATALOG)
+
 # ── Dataset Seeding ───────────────────────────────────────────────────────────
 
 def seed_datasets(db: Session) -> None:
@@ -2043,6 +2052,7 @@ DOMAIN_FILTERS = [
     "Geography",
     "Sports",
     "Economics & Finance",
+    *PHASE4_DOMAINS,
 ]
 
 

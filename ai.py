@@ -36,6 +36,9 @@ _SEARCH_STOPWORDS = {
     "platform", "tool", "system", "project", "build", "building", "create",
     "making", "make", "need", "want", "looking", "data", "dataset", "datasets",
     "api", "page", "html", "said", "that", "this", "from", "using", "dashboard",
+    "tracker", "finder", "explorer", "scanner", "monitor", "manager", "viewer",
+    "directory", "catalog", "registry", "index", "engine", "portal", "list",
+    "predictor", "analyzer", "assistant", "platform",
 }
 
 
@@ -147,7 +150,7 @@ CRITICAL RULES:
 The JSON structure you must return:
 {
   "project_type": "string — concise project category",
-  "detected_domain": "string — primary domain from: Information Technology, Electronics, Healthcare, Geography, Sports, Economics & Finance",
+  "detected_domain": "string — primary domain from: Information Technology, Electronics, Healthcare, Geography, Sports, Economics & Finance, Cybersecurity, Climate & Environment, Space & Astronomy, Education & Research, Government & Public Data",
   "secondary_domains": ["array of secondary domains if applicable"],
   "summary": "string — 2-3 sentences describing what this project does and why these datasets help",
   "solution_pack": "string — recommended solution pack ID (null if none fits well)",
@@ -475,7 +478,12 @@ def _match_solution_pack(user_input: str, datasets: list[Dataset]) -> Optional[s
         "location-intelligence-pack": ["location", "geography", "map", "city", "country", "airport", "travel", "earthquake"],
         "university-finder-pack": ["university", "college", "education", "campus", "school", "student"],
         "oss-ecosystem-pack": ["pypi", "npm", "rust", "crates", "docker", "security", "vulnerability", "cve", "dependency"],
-        "macro-economics-pack": ["gdp", "inflation", "currency", "exchange", "forex", "macro", "economy", "treasury"],
+        "macro-economics-pack": ["gdp", "inflation", "currency", "exchange", "forex", "macro", "economy", "treasury", "crypto", "bitcoin", "gold"],
+        "cybersecurity-intel-pack": ["cve", "nvd", "epss", "exploit", "advisory", "ghsa", "cybersecurity", "threat", "cisa", "kev"],
+        "climate-environment-pack": ["climate", "co2", "emissions", "carbon", "wildfire", "flood", "air quality", "aqi", "marine", "biodiversity", "renewable"],
+        "space-astronomy-pack": ["exoplanet", "asteroid", "nasa", "rocket", "launch", "astronaut", "satellite", "solar", "space station", "astronomy"],
+        "research-education-pack": ["university", "research", "openalex", "citations", "journal", "grant", "funder", "arxiv", "doaj"],
+        "gov-public-data-pack": ["federal", "regulation", "government", "nyc", "311", "holiday", "public debt", "civic", "agency"],
     }
 
     for pack_id, keywords in pack_keywords.items():

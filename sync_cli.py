@@ -95,9 +95,10 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--all", action="store_true", help="Sync all active datasets")
     parser.add_argument("--due", action="store_true", help="Sync only datasets overdue for sync")
     parser.add_argument("--slug", action="append", default=[], help="Specific dataset slug(s) to sync")
+    parser.add_argument("--domain", action="append", default=[], help="Filter sync by dataset domain(s)")
     parser.add_argument("--dry-run", action="store_true", help="Validate upstream connectors without writing to cloud storage")
     parser.add_argument("--migrate", action="store_true", help="Run Alembic migrations and seed catalog before syncing")
-    parser.add_argument("--workers", type=int, default=2, help="Max concurrent dataset sync workers")
+    parser.add_argument("--workers", type=int, default=3, help="Max concurrent dataset sync workers")
     args = parser.parse_args(argv)
 
     if args.migrate or not args.dry_run:
@@ -106,13 +107,19 @@ def main(argv: List[str] | None = None) -> int:
             seed_datasets(db)
         if not args.dry_run:
             storage_manager.initialize_repository()
+            reg = storage_manager.get_registry() or []
+            if len(reg) < len(DATASET_CATALOG):
+                storage_manager.update_registry(DATASET_CATALOG)
 
+    wanted_domains = {d.strip().lower() for d in args.domain if d.strip()}
     targets: List[tuple[str, str]] = []
     if args.dry_run and not args.migrate:
-        catalog_map = {d["slug"]: d["connector"] for d in DATASET_CATALOG}
+        catalog_map = {d["slug"]: d for d in DATASET_CATALOG}
         if args.slug:
             for s in args.slug:
-                targets.append((s, catalog_map.get(s, "")))
+                targets.append((s, (catalog_map.get(s) or {}).get("connector", "")))
+        elif wanted_domains:
+            targets = [(d["slug"], d["connector"]) for d in DATASET_CATALOG if d["domain"].lower() in wanted_domains]
         else:
             targets = [(d["slug"], d["connector"]) for d in DATASET_CATALOG]
     else:
@@ -125,6 +132,8 @@ def main(argv: List[str] | None = None) -> int:
                 rows = [r for r in rows if _is_due(r)]
             elif not args.all:
                 rows = [r for r in rows if _is_due(r)]
+            if wanted_domains:
+                rows = [r for r in rows if (r.domain or "").lower() in wanted_domains]
             targets = [(r.slug, r.connector) for r in rows]
 
     if not targets:
@@ -133,7 +142,7 @@ def main(argv: List[str] | None = None) -> int:
 
     logger.info("Starting sync run for %d dataset(s) (dry_run=%s)...", len(targets), args.dry_run)
     results = []
-    max_workers = max(1, min(args.workers, 4))
+    max_workers = max(1, min(args.workers, 6))
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         if args.dry_run:

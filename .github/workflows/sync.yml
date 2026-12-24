@@ -10,6 +10,10 @@ on:
         description: "Optional comma-separated dataset slugs (leave blank to sync overdue)"
         required: false
         default: ""
+      domain:
+        description: "Optional domain filter (e.g. Cybersecurity, Space & Astronomy)"
+        required: false
+        default: ""
       force_all:
         description: "Sync ALL active datasets (even if not overdue)"
         type: boolean
@@ -55,13 +59,16 @@ jobs:
           S3_PREFIX: ${{ vars.S3_PREFIX || 'omnicore-registry' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ARGS="--migrate"
+          ARGS="--migrate --workers 4"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           elif [ "${{ inputs.force_all }}" = "true" ]; then
             ARGS="$ARGS --all"
           else
             ARGS="$ARGS --due"
+          fi
+          if [ -n "${{ inputs.domain }}" ]; then
+            ARGS="$ARGS --domain ${{ inputs.domain }}"
           fi
           if [ -n "${{ inputs.slugs }}" ]; then
             IFS=',' read -ra SLUG_ARR <<< "${{ inputs.slugs }}"

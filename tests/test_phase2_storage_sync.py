@@ -66,8 +66,8 @@ class MemoryStorageProvider(StorageProvider):
 
 # ── 1. Catalog & Anti-Mock Verification ───────────────────────────────────────
 
-def test_catalog_has_45_verified_datasets_and_valid_connectors():
-    assert len(DATASET_CATALOG) == 45
+def test_catalog_has_100_verified_datasets_and_valid_connectors():
+    assert len(DATASET_CATALOG) == 100
     slugs = [d["slug"] for d in DATASET_CATALOG]
     assert len(set(slugs)) == len(slugs), "Duplicate dataset slugs detected"
 
@@ -93,6 +93,8 @@ def test_no_jsonplaceholder_or_mock_urls_in_backend_sources():
         "economics_connectors.py",
         "sports_connectors.py",
         "phase3_connectors.py",
+        "phase4_connectors.py",
+        "phase4_catalog.py",
         "datasets.py",
     ]
     for fname in source_files:
@@ -112,7 +114,7 @@ def test_seeded_catalog_updates_remediated_metadata(tmp_path):
     with LocalSession() as db:
         seed_datasets(db)
         total = db.query(Dataset).filter_by(is_active=True).count()
-        assert total == 45
+        assert total == 100
 
         # Simulate stale legacy metadata before Phase 2 upgrade, then re-seed
         so = db.query(Dataset).filter_by(slug="stackoverflow-survey").first()
