@@ -30,6 +30,79 @@ logger = logging.getLogger("omnicore.ai")
 
 # ── Search Engine ─────────────────────────────────────────────────────────────
 
+_SEARCH_STOPWORDS = {
+    "a", "an", "the", "i", "im", "am", "is", "are", "to", "for", "of", "in",
+    "on", "with", "and", "or", "my", "app", "application", "website", "web",
+    "platform", "tool", "system", "project", "build", "building", "create",
+    "making", "make", "need", "want", "looking", "data", "dataset", "datasets",
+    "api", "page", "html", "said", "that", "this", "from", "using", "dashboard",
+}
+
+
+def _extract_search_terms(query: str) -> list[str]:
+    return [
+        t for t in re.findall(r"[a-z0-9]{2,}", query.lower())
+        if t not in _SEARCH_STOPWORDS
+    ]
+
+
+def _score_datasets(
+    query: str,
+    db: Session,
+    limit: int = 10,
+    domain_filter: Optional[str] = None,
+) -> tuple[list[Dataset], float]:
+    """
+    Score datasets strictly by word-boundary keyword relevance separate from quality/popularity.
+    Returns (matched_datasets, max_keyword_score).
+    """
+    if not query.strip():
+        q = db.query(Dataset).filter_by(is_active=True)
+        if domain_filter:
+            q = q.filter(Dataset.domain == domain_filter)
+        return q.order_by(Dataset.popularity.desc()).limit(limit).all(), 0.0
+
+    terms = _extract_search_terms(query)
+    if not terms:
+        return [], 0.0
+
+    q = db.query(Dataset).filter_by(is_active=True)
+    if domain_filter:
+        q = q.filter(Dataset.domain == domain_filter)
+    all_datasets = q.all()
+    scored: list[tuple[float, float, Dataset]] = []
+
+    for ds in all_datasets:
+        kw_score = 0.0
+        name_l = ds.name.lower()
+        cat_l = ds.category.lower()
+        tags_l = ds.tags.lower()
+        dom_l = ds.domain.lower()
+        desc_l = ds.description.lower()
+
+        for term in terms:
+            stem = term[:-1] if term.endswith("s") and len(term) > 4 else term
+            pat = re.compile(rf"\b{re.escape(stem)}(?:s|es)?\b")
+            if pat.search(name_l):
+                kw_score += 10.0
+            if pat.search(cat_l):
+                kw_score += 5.0
+            if pat.search(tags_l):
+                kw_score += 4.0
+            if pat.search(dom_l):
+                kw_score += 3.0
+            if pat.search(desc_l):
+                kw_score += 2.0
+
+        if kw_score > 0:
+            total_score = kw_score + ds.quality_score * 0.4 + min(ds.popularity / 1000, 3.0)
+            scored.append((total_score, kw_score, ds))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_kw = max((s[1] for s in scored), default=0.0)
+    return [ds for _, _, ds in scored[:limit]], top_kw
+
+
 def search_datasets(
     query: str,
     db: Session,
@@ -39,51 +112,8 @@ def search_datasets(
     """
     Search datasets by keyword against name, description, tags, category, domain.
     """
-    if not query.strip():
-        q = db.query(Dataset).filter_by(is_active=True)
-        if domain_filter:
-            q = q.filter(Dataset.domain == domain_filter)
-        return q.order_by(Dataset.popularity.desc()).limit(limit).all()
-
-    terms = query.lower().split()
-    q = db.query(Dataset).filter_by(is_active=True)
-    if domain_filter:
-        q = q.filter(Dataset.domain == domain_filter)
-    all_datasets = q.all()
-    scored: list[tuple[float, Dataset]] = []
-
-    for ds in all_datasets:
-        score = 0.0
-        search_text = (
-            ds.name.lower() + " " +
-            ds.description.lower() + " " +
-            ds.domain.lower() + " " +
-            ds.category.lower() + " " +
-            ds.tags.lower()
-        )
-
-        for term in terms:
-            if term in ds.name.lower():
-                score += 10.0
-            if term in ds.category.lower():
-                score += 5.0
-            if term in ds.tags.lower():
-                score += 4.0
-            if term in ds.domain.lower():
-                score += 3.0
-            if term in ds.description.lower():
-                score += 2.0
-            if term in search_text:
-                score += 1.0
-
-        score += ds.quality_score * 0.5
-        score += min(ds.popularity / 1000, 5.0)
-
-        if score > 0:
-            scored.append((score, ds))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [ds for _, ds in scored[:limit]]
+    matched, _ = _score_datasets(query, db, limit=limit, domain_filter=domain_filter)
+    return matched
 
 
 # ── BuildPilot AI Client (Routed via AIProviderRouter) ────────────────────────
@@ -132,6 +162,13 @@ The JSON structure you must return:
   "suggested_filters": ["list of useful query parameters or schema fields for this use case"],
   "estimated_integration_time": "string (e.g. '2–4 hours')",
   "difficulty": "Beginner|Intermediate|Advanced",
+  "coverage_status": "matched|partial|fallback_url_to_api",
+  "url_to_api_failover": {
+    "recommended": false,
+    "reason": "string or null — explain why curated datasets fall short only when coverage_status is fallback_url_to_api",
+    "suggested_hint": "string or null — concise URL-to-API extraction hint for the missing data",
+    "example_sources": ["1-3 public webpage/feed types the user can paste into URL-to-API when failover is recommended"]
+  },
   "quick_start": ["ordered list of 5–7 concrete steps to get started"],
   "code_examples": {
     "python": "complete working Python example using requests library",
@@ -168,16 +205,84 @@ Available datasets and real columns in OmniCore (ONLY use these slugs and fields
 Return the project blueprint JSON now."""
 
 
+def _build_url_to_api_failover(
+    user_input: str,
+    recommended: bool,
+    reason: Optional[str] = None,
+    suggested_hint: Optional[str] = None,
+    example_sources: Optional[list[str]] = None,
+) -> dict:
+    if not recommended:
+        return {
+            "recommended": False,
+            "reason": None,
+            "suggested_hint": None,
+            "target_route": "/extractor",
+            "example_sources": [],
+        }
+    return {
+        "recommended": True,
+        "reason": reason or (
+            "OmniCore's built-in dataset catalog does not currently cover this specific topic cleanly. "
+            "Use the URL-to-API Extractor as a failover to turn any legal, public web table, JSON endpoint, or RSS/Atom feed into a private OmniCore REST API."
+        ),
+        "suggested_hint": (suggested_hint or user_input).strip()[:160],
+        "target_route": "/extractor",
+        "example_sources": example_sources or [
+            "Public HTML data tables or directories",
+            "Public JSON endpoints or open-data APIs",
+            "Public RSS / Atom feeds or JSON-LD pages",
+        ],
+    }
+
+
+def _finalize_blueprint(
+    blueprint: dict,
+    user_input: str,
+    has_good_match: bool,
+    solution_pack_id: Optional[str],
+) -> dict:
+    recs = blueprint.get("recommended_datasets") or []
+    ai_failover = blueprint.get("url_to_api_failover") if isinstance(blueprint.get("url_to_api_failover"), dict) else {}
+    ai_status = blueprint.get("coverage_status")
+
+    failover_needed = (
+        len(recs) == 0
+        or ai_status == "fallback_url_to_api"
+        or bool(ai_failover.get("recommended"))
+        or (not has_good_match and solution_pack_id is None)
+    )
+
+    blueprint["blueprint_version"] = "1.0"
+    blueprint["generated_at"] = _iso_utc(utcnow())
+    blueprint["project_prompt"] = user_input
+    blueprint["coverage_status"] = (
+        "fallback_url_to_api"
+        if failover_needed
+        else (ai_status if ai_status in {"matched", "partial"} else "matched")
+    )
+    blueprint["url_to_api_failover"] = _build_url_to_api_failover(
+        user_input=user_input,
+        recommended=failover_needed,
+        reason=ai_failover.get("reason") if failover_needed else None,
+        suggested_hint=ai_failover.get("suggested_hint") if failover_needed else None,
+        example_sources=ai_failover.get("example_sources") if failover_needed else None,
+    )
+    return blueprint
+
+
 def _generate_fallback_blueprint(
     user_input: str,
     matched_datasets: list[Dataset],
     solution_pack_id: Optional[str],
+    has_good_match: bool = True,
 ) -> dict:
-    """Rule-based blueprint generator used when OpenRouter is not configured."""
-    domain = matched_datasets[0].domain if matched_datasets else "Information Technology"
+    """Rule-based blueprint generator used when OpenRouter/NVIDIA AI is not configured or fails."""
+    effective_matches = matched_datasets if (has_good_match or solution_pack_id) else []
+    domain = effective_matches[0].domain if effective_matches else "Custom Web Extraction"
 
     recommendations = []
-    for i, ds in enumerate(matched_datasets[:6]):
+    for i, ds in enumerate(effective_matches[:6]):
         recommendations.append({
             "slug": ds.slug,
             "reason": f"{ds.name} provides {ds.category.lower()} data relevant to your project.",
@@ -186,30 +291,53 @@ def _generate_fallback_blueprint(
         })
 
     api_key_placeholder = "YOUR_OMNICORE_API_KEY"
-    first_slug = matched_datasets[0].slug if matched_datasets else "world-countries"
+    first_slug = effective_matches[0].slug if effective_matches else "your-custom-api-slug"
     base_url = settings.PUBLIC_BASE_URL.rstrip("/")
+    data_path = (
+        f"/api/v1/datasets/{first_slug}/data"
+        if effective_matches
+        else "/api/v1/my-datasets/{your_published_slug}/data"
+    )
+    failover = _build_url_to_api_failover(user_input, recommended=not effective_matches)
 
-    return {
-        "project_type": user_input[:80],
-        "detected_domain": domain,
-        "secondary_domains": [],
-        "summary": (
-            f"Based on your description, OmniCore has identified {len(matched_datasets)} "
-            "relevant dataset(s) that can power your application."
-        ),
-        "solution_pack": solution_pack_id,
-        "recommended_datasets": recommendations,
-        "suggested_filters": ["country", "date", "limit", "page"],
-        "estimated_integration_time": "2–4 hours",
-        "difficulty": "Beginner",
-        "quick_start": [
+    summary = (
+        f"Based on your description, OmniCore identified {len(effective_matches)} relevant built-in dataset(s) to power your application."
+        if effective_matches
+        else "OmniCore could not match an exact built-in dataset for this specialized request. As a failover, use the URL-to-API Extractor to convert any legal public source into your own private OmniCore REST API."
+    )
+
+    quick_start = (
+        [
             "Register at OmniCore to get your universal API key.",
             "Explore the recommended datasets in the Data Explorer.",
             "Test your first API call in the API Console.",
             "Copy the endpoint URL and API key into your application.",
             "Use the code examples below to make your first request.",
             "Add pagination (page, page_size) to handle large datasets.",
-        ],
+        ]
+        if effective_matches
+        else [
+            "Open the URL-to-API Extractor inside OmniCore.",
+            "Paste a public webpage, HTML table, JSON endpoint, or RSS/Atom URL covering your topic.",
+            "Click Preview Data to verify the detected columns and records.",
+            "Click Publish Private API to create your Parquet-backed OmniCore endpoint.",
+            "Query /api/v1/my-datasets/{slug}/data with your omni_ API key and pagination.",
+        ]
+    )
+
+    bp = {
+        "project_type": user_input[:80],
+        "detected_domain": domain,
+        "secondary_domains": [],
+        "summary": summary,
+        "solution_pack": solution_pack_id,
+        "recommended_datasets": recommendations,
+        "suggested_filters": ["country", "date", "limit", "page"] if effective_matches else ["page", "page_size"],
+        "estimated_integration_time": "2–4 hours" if effective_matches else "15–30 minutes",
+        "difficulty": "Beginner",
+        "coverage_status": "matched" if effective_matches else "fallback_url_to_api",
+        "url_to_api_failover": failover,
+        "quick_start": quick_start,
         "code_examples": {
             "python": f'''import requests
 
@@ -217,7 +345,7 @@ API_KEY = "{api_key_placeholder}"
 BASE_URL = "{base_url}"
 
 response = requests.get(
-    f"{{BASE_URL}}/api/v1/datasets/{first_slug}/data",
+    f"{{BASE_URL}}{data_path}",
     headers={{"Authorization": f"Bearer {{API_KEY}}"}},
     params={{"page": 1, "page_size": 20}}
 )
@@ -230,7 +358,7 @@ for record in data["data"]:
 const BASE_URL = "{base_url}";
 
 const response = await fetch(
-  `${{BASE_URL}}/api/v1/datasets/{first_slug}/data?page=1&page_size=20`,
+  `${{BASE_URL}}{data_path}?page=1&page_size=20`,
   {{
     headers: {{
       "Authorization": `Bearer ${{API_KEY}}`
@@ -255,7 +383,7 @@ const BASE_URL = "{base_url}";
 
 export async function fetchOmniCoreData(): Promise<OmniCoreResponse> {{
   const res = await fetch(
-    `${{BASE_URL}}/api/v1/datasets/{first_slug}/data?page=1&page_size=20`,
+    `${{BASE_URL}}{data_path}?page=1&page_size=20`,
     {{ headers: {{ Authorization: `Bearer ${{API_KEY}}` }} }}
   );
   if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
@@ -273,7 +401,7 @@ BASE_URL = "{base_url}"
 async def get_data(page: int = 1, page_size: int = 20):
     async with httpx.AsyncClient() as client:
         response = await client.get(
-            f"{{BASE_URL}}/api/v1/datasets/{first_slug}/data",
+            f"{{BASE_URL}}{data_path}",
             headers={{"Authorization": f"Bearer {{API_KEY}}"}},
             params={{"page": page, "page_size": page_size}}
         )
@@ -289,7 +417,7 @@ const BASE_URL = "{base_url}";
 app.get("/data", async (req, res) => {{
   const {{ page = 1, page_size = 20 }} = req.query;
   const response = await axios.get(
-    `${{BASE_URL}}/api/v1/datasets/{first_slug}/data`,
+    `${{BASE_URL}}{data_path}`,
     {{
       headers: {{ Authorization: `Bearer ${{API_KEY}}` }},
       params: {{ page, page_size }}
@@ -301,12 +429,13 @@ app.get("/data", async (req, res) => {{
 app.listen(3001, () => console.log("Server running on port 3001"));
 ''',
             "curl": f'''curl -X GET \\
-  "{base_url}/api/v1/datasets/{first_slug}/data?page=1&page_size=20" \\
+  "{base_url}{data_path}?page=1&page_size=20" \\
   -H "Authorization: Bearer {api_key_placeholder}" \\
   -H "Accept: application/json"
 ''',
         },
     }
+    return _finalize_blueprint(bp, user_input, has_good_match, solution_pack_id)
 
 
 def _parse_ai_response(raw: str, valid_slugs: set[str]) -> dict:
@@ -362,16 +491,18 @@ def _match_solution_pack(user_input: str, datasets: list[Dataset]) -> Optional[s
 
 
 async def run_buildpilot(user_input: str, db: Session) -> dict:
-    """Main BuildPilot service function."""
-    matched_datasets = search_datasets(user_input, db, limit=10)
+    """Main BuildPilot service function with confidence-gated URL-to-API failover."""
+    matched_datasets, max_kw_score = _score_datasets(user_input, db, limit=10)
+    solution_pack_id = _match_solution_pack(user_input, matched_datasets)
+    has_good_match = (bool(matched_datasets) and max_kw_score >= 4.0) or (solution_pack_id is not None)
 
-    if not matched_datasets:
-        matched_datasets = db.query(Dataset).filter_by(is_active=True).order_by(
+    candidate_datasets = matched_datasets
+    if not candidate_datasets:
+        candidate_datasets = db.query(Dataset).filter_by(is_active=True).order_by(
             Dataset.popularity.desc()
         ).limit(6).all()
 
-    solution_pack_id = _match_solution_pack(user_input, matched_datasets)
-    valid_slugs = {d.slug for d in matched_datasets}
+    valid_slugs = {d.slug for d in candidate_datasets}
 
     if _ai_provider._is_configured():
         try:
@@ -382,11 +513,18 @@ async def run_buildpilot(user_input: str, db: Session) -> dict:
                 "category": d.category,
                 "tags": d.tags_list,
                 "schema_fields": [f.get("name") for f in d.schema_dict.get("fields", [])[:10]],
-            } for d in matched_datasets]
+            } for d in candidate_datasets]
+
+            prompt_content = _build_user_prompt(user_input, available)
+            if not has_good_match:
+                prompt_content += (
+                    "\n\nNOTE: Keyword search found no strong catalog match. Only recommend datasets if they genuinely fit the idea; "
+                    "otherwise return recommended_datasets: [] and set coverage_status='fallback_url_to_api' with url_to_api_failover.recommended=true."
+                )
 
             messages = [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": _build_user_prompt(user_input, available)},
+                {"role": "user", "content": prompt_content},
             ]
             ai_res = await ai_router.achat_with_meta(messages, temperature=0.2, max_tokens=3000)
 
@@ -395,7 +533,7 @@ async def run_buildpilot(user_input: str, db: Session) -> dict:
             blueprint["_ai_provider"] = ai_res["provider"]
             blueprint["_ai_model"] = ai_res["model"]
             blueprint["solution_pack"] = solution_pack_id or blueprint.get("solution_pack")
-            return blueprint
+            return _finalize_blueprint(blueprint, user_input, has_good_match, solution_pack_id)
         except Exception as exc:
             logger.warning("AI call failed, using fallback: %s", exc)
 
@@ -403,9 +541,11 @@ async def run_buildpilot(user_input: str, db: Session) -> dict:
         from desktop_bridge import proxy_buildpilot
         cloud_bp = await proxy_buildpilot(user_input)
         if cloud_bp:
-            return cloud_bp
+            return _finalize_blueprint(cloud_bp, user_input, has_good_match, solution_pack_id)
 
-    blueprint = _generate_fallback_blueprint(user_input, matched_datasets, solution_pack_id)
+    blueprint = _generate_fallback_blueprint(
+        user_input, matched_datasets, solution_pack_id, has_good_match=has_good_match
+    )
     blueprint["_source"] = "fallback"
     return blueprint
 
