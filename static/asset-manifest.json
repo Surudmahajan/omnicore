@@ -1,23 +1,23 @@
 {
   "files": {
-    "main.css": "./static/css/main.9266c0aa.css",
-    "main.js": "./static/js/main.38291976.js",
-    "static/js/935.1d56c40d.chunk.js": "./static/js/935.1d56c40d.chunk.js",
-    "static/js/550.69db3fd4.chunk.js": "./static/js/550.69db3fd4.chunk.js",
-    "static/js/539.9d374e37.chunk.js": "./static/js/539.9d374e37.chunk.js",
-    "static/js/151.f6cc566c.chunk.js": "./static/js/151.f6cc566c.chunk.js",
+    "main.css": "./static/css/main.511c17ef.css",
+    "main.js": "./static/js/main.31fa8af3.js",
+    "static/js/935.08bcef46.chunk.js": "./static/js/935.08bcef46.chunk.js",
+    "static/js/550.1536ccbf.chunk.js": "./static/js/550.1536ccbf.chunk.js",
+    "static/js/539.153464b4.chunk.js": "./static/js/539.153464b4.chunk.js",
+    "static/js/151.65049d69.chunk.js": "./static/js/151.65049d69.chunk.js",
     "static/js/569.4db3466c.chunk.js": "./static/js/569.4db3466c.chunk.js",
-    "static/js/990.009678ab.chunk.js": "./static/js/990.009678ab.chunk.js",
-    "static/js/919.e377324e.chunk.js": "./static/js/919.e377324e.chunk.js",
-    "static/js/505.fe06cb07.chunk.js": "./static/js/505.fe06cb07.chunk.js",
-    "static/js/331.c98b81af.chunk.js": "./static/js/331.c98b81af.chunk.js",
-    "static/js/965.1a01c274.chunk.js": "./static/js/965.1a01c274.chunk.js",
-    "static/js/75.27d94d22.chunk.js": "./static/js/75.27d94d22.chunk.js",
+    "static/js/990.6612327d.chunk.js": "./static/js/990.6612327d.chunk.js",
+    "static/js/919.815f3802.chunk.js": "./static/js/919.815f3802.chunk.js",
+    "static/js/505.ddd8c6a7.chunk.js": "./static/js/505.ddd8c6a7.chunk.js",
+    "static/js/331.23c38669.chunk.js": "./static/js/331.23c38669.chunk.js",
+    "static/js/965.e153610a.chunk.js": "./static/js/965.e153610a.chunk.js",
+    "static/js/75.7bdb11bd.chunk.js": "./static/js/75.7bdb11bd.chunk.js",
     "static/js/164.13adc5dd.chunk.js": "./static/js/164.13adc5dd.chunk.js",
     "index.html": "./index.html"
   },
   "entrypoints": [
-    "static/css/main.9266c0aa.css",
-    "static/js/main.38291976.js"
+    "static/css/main.511c17ef.css",
+    "static/js/main.31fa8af3.js"
   ]
 }
