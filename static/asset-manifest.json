@@ -1,23 +1,24 @@
 {
   "files": {
-    "main.css": "./static/css/main.511c17ef.css",
-    "main.js": "./static/js/main.18cea479.js",
-    "static/js/935.9fe9d795.chunk.js": "./static/js/935.9fe9d795.chunk.js",
-    "static/js/550.2e1f5ade.chunk.js": "./static/js/550.2e1f5ade.chunk.js",
-    "static/js/539.a6f4a76e.chunk.js": "./static/js/539.a6f4a76e.chunk.js",
-    "static/js/151.cd94fce9.chunk.js": "./static/js/151.cd94fce9.chunk.js",
-    "static/js/569.4db3466c.chunk.js": "./static/js/569.4db3466c.chunk.js",
-    "static/js/990.3041d8bb.chunk.js": "./static/js/990.3041d8bb.chunk.js",
-    "static/js/919.9055ae75.chunk.js": "./static/js/919.9055ae75.chunk.js",
-    "static/js/505.35b2a4b4.chunk.js": "./static/js/505.35b2a4b4.chunk.js",
-    "static/js/331.8d7f38b5.chunk.js": "./static/js/331.8d7f38b5.chunk.js",
-    "static/js/965.3e35ed27.chunk.js": "./static/js/965.3e35ed27.chunk.js",
-    "static/js/75.bcf5b93a.chunk.js": "./static/js/75.bcf5b93a.chunk.js",
-    "static/js/164.a2192d86.chunk.js": "./static/js/164.a2192d86.chunk.js",
+    "main.css": "./static/css/main.4264b0bf.css",
+    "main.js": "./static/js/main.78ca42d7.js",
+    "static/js/261.f56b6ff0.chunk.js": "./static/js/261.f56b6ff0.chunk.js",
+    "static/js/385.3e03f5d4.chunk.js": "./static/js/385.3e03f5d4.chunk.js",
+    "static/js/525.186549b1.chunk.js": "./static/js/525.186549b1.chunk.js",
+    "static/js/144.d08f84cb.chunk.js": "./static/js/144.d08f84cb.chunk.js",
+    "static/js/624.bad7b4f4.chunk.js": "./static/js/624.bad7b4f4.chunk.js",
+    "static/js/30.6077a571.chunk.js": "./static/js/30.6077a571.chunk.js",
+    "static/js/919.3b61a03a.chunk.js": "./static/js/919.3b61a03a.chunk.js",
+    "static/js/505.cb43a416.chunk.js": "./static/js/505.cb43a416.chunk.js",
+    "static/js/245.2cb5eb35.chunk.js": "./static/js/245.2cb5eb35.chunk.js",
+    "static/js/965.322c36fe.chunk.js": "./static/js/965.322c36fe.chunk.js",
+    "static/js/380.3db43c68.chunk.js": "./static/js/380.3db43c68.chunk.js",
+    "static/js/698.015a5961.chunk.js": "./static/js/698.015a5961.chunk.js",
+    "static/js/487.4b3498ce.chunk.js": "./static/js/487.4b3498ce.chunk.js",
     "index.html": "./index.html"
   },
   "entrypoints": [
-    "static/css/main.511c17ef.css",
-    "static/js/main.18cea479.js"
+    "static/css/main.4264b0bf.css",
+    "static/js/main.78ca42d7.js"
   ]
 }
