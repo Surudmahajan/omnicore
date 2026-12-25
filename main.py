@@ -12,6 +12,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import _rate_limit_exceeded_handler
@@ -178,10 +179,18 @@ async def security_and_limits_middleware(request: Request, call_next):
         "base-uri 'self';"
     )
 
+    if request.url.path.startswith("/static/") and response.status_code == 200:
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+    elif "text/html" in response.headers.get("content-type", ""):
+        response.headers.setdefault("Cache-Control", "no-cache")
+
     if settings.is_production:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
     return response
+
+
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
 # ── Global Exception Handler ───────────────────────────────────────────────────
