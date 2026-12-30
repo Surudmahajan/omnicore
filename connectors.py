@@ -184,8 +184,25 @@ class BaseConnector(ABC):
         return score, stats
 
     def _compute_hash(self, records: list[dict]) -> str:
-        payload = json.dumps(records, sort_keys=True, default=str).encode()
-        return hashlib.sha256(payload).hexdigest()
+        """Stream SHA-256 across rows without materialising a full duplicate JSON buffer in RAM."""
+        h = hashlib.sha256()
+        h.update(b"[")
+        for idx, rec in enumerate(records):
+            if idx:
+                h.update(b",")
+            h.update(json.dumps(rec, sort_keys=True, default=str).encode("utf-8"))
+        h.update(b"]")
+        return h.hexdigest()
+
+    def close(self) -> None:
+        """Explicitly release HTTP connection pools rather than waiting for __del__."""
+        client = getattr(self, "_client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+            self._client = None
 
     def publish(self, result: ConnectorResult) -> None:
         pass
@@ -199,9 +216,11 @@ class BaseConnector(ABC):
             logger.info("[%s] Starting sync.", self.name)
             raw = self.download()
             valid, warnings = self.validate(raw)
+            del raw
             if warnings:
                 logger.warning("[%s] Validation warnings: %s", self.name, warnings[:5])
             normalised = self.normalize(valid)
+            del valid
             if not normalised:
                 return ConnectorResult(
                     success=False,
@@ -211,6 +230,9 @@ class BaseConnector(ABC):
             schema = self.extract_metadata(normalised)
             score, stats = self.calculate_quality(normalised)
             hash_val = self._compute_hash(normalised)
+            approx_bytes = sum(len(json.dumps(r, default=str).encode("utf-8")) for r in normalised[:100])
+            if len(normalised) > 100:
+                approx_bytes = int(approx_bytes * (len(normalised) / 100))
 
             logger.info("[%s] Sync complete. %d records. Quality: %.1f", self.name, len(normalised), score)
 
@@ -218,7 +240,7 @@ class BaseConnector(ABC):
                 success=True,
                 records=normalised,
                 record_count=len(normalised),
-                file_size_bytes=len(json.dumps(normalised, default=str).encode()),
+                file_size_bytes=approx_bytes,
                 schema_info=schema,
                 statistics=stats,
                 quality_score=score,
@@ -227,12 +249,11 @@ class BaseConnector(ABC):
         except Exception as exc:
             logger.error("[%s] Sync failed: %s", self.name, exc)
             return ConnectorResult(success=False, error=str(exc))
+        finally:
+            self.close()
 
     def __del__(self):
-        try:
-            self._client.close()
-        except Exception:
-            pass
+        self.close()
 
 
 # ── Type Inference Utility ────────────────────────────────────────────────────

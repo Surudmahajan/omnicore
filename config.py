@@ -94,6 +94,8 @@ class Settings(BaseSettings):
 
     # ── Sync Engine ───────────────────────────────────────────────────────────
     SYNC_INTERVAL_HOURS: int = 24
+    SYNC_STARTUP_DELAY_SECONDS: int = 60
+    SYNC_MAX_PER_CYCLE: int = 5
 
     # ── 2-Way Cloud Storage (Primary + Failover) ─────────────────────────────
     STORAGE_PRIMARY: str = "hf"            # "hf" or "s3"

@@ -9,6 +9,7 @@ Orchestrates the full pipeline:
 The pipeline never writes directly to the registry — it goes
 through the version manager and registry update steps.
 """
+import gc
 import json
 import logging
 import os
@@ -208,7 +209,10 @@ class AcquisitionPipeline:
             return ConnectorResult(success=True, records=[], record_count=0)
 
         # Stages 2–8: Delegated to connector.sync()
-        result = connector.sync()
+        try:
+            result = connector.sync()
+        finally:
+            connector.close()
 
         if not result.success:
             return result
@@ -237,6 +241,7 @@ class AcquisitionPipeline:
                 new_version = _increment_version(dataset.version)
                 import pandas as pd
                 df = pd.DataFrame(result.records)
+                result.records.clear()
                 file_size = int(df.memory_usage(deep=True).sum())
                 columns_count = len(df.columns)
                 cat = dataset.category
@@ -255,25 +260,33 @@ class AcquisitionPipeline:
 
         # Perform network 2-way storage upload outside DB transaction so locks aren't held
         upload_report = None
+        has_df = False
         if result.success and result.record_count > 0 and df is not None:
+            has_df = True
             from storage import storage_manager
-            upload_report = storage_manager.upload_dataset(df, cat, slug, ds_dict_base, new_version)
-            registry = storage_manager.get_registry()
-            updated = False
-            for i, entry in enumerate(registry):
-                if entry.get("slug") == slug:
-                    registry[i] = ds_dict_base
-                    updated = True
-                    break
-            if not updated:
-                registry.append(ds_dict_base)
-            storage_manager.update_registry(registry)
+            try:
+                upload_report = storage_manager.upload_dataset(df, cat, slug, ds_dict_base, new_version)
+                registry = storage_manager.get_registry()
+                updated = False
+                for i, entry in enumerate(registry):
+                    if entry.get("slug") == slug:
+                        registry[i] = ds_dict_base
+                        updated = True
+                        break
+                if not updated:
+                    registry.append(ds_dict_base)
+                storage_manager.update_registry(registry)
+                registry.clear()
+            finally:
+                del df
+                df = None
+                gc.collect()
 
         with db_session() as db:
             dataset = db.query(Dataset).filter_by(slug=slug).first()
             sync_log = db.query(SyncLog).filter_by(id=sync_log_id).first()
 
-            if result.success and result.record_count > 0 and df is not None:
+            if result.success and result.record_count > 0 and has_df:
                 db.query(DatasetVersion).filter_by(
                     dataset_id=dataset.id, is_current=True
                 ).update({"is_current": False})

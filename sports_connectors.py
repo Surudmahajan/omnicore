@@ -31,6 +31,7 @@ class SportsConnector(BaseConnector):
                     df = pd.read_csv(io.StringIO(response.text), on_bad_lines='skip', engine='python')
                     df = df.astype(object).where(pd.notnull(df), None)
                     data = df.to_dict('records')
+                    del df
                 else:
                     data = response.json()
         except Exception as e:

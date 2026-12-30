@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -194,6 +195,9 @@ class S3StorageProvider(StorageProvider):
 
     def __init__(self, client=None):
         self._injected_client = client
+        self._cached_client = None
+        self._cached_sig: Optional[tuple] = None
+        self._client_lock = threading.Lock()
 
     def is_configured(self) -> bool:
         if self._injected_client is not None and settings.S3_BUCKET:
@@ -207,22 +211,33 @@ class S3StorageProvider(StorageProvider):
     def _client(self):
         if self._injected_client is not None:
             return self._injected_client
-        import boto3
-        from botocore.config import Config as BotoConfig
-
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.S3_ENDPOINT_URL or None,
-            aws_access_key_id=settings.S3_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
-            region_name=settings.S3_REGION or "us-east-1",
-            config=BotoConfig(
-                signature_version="s3v4",
-                retries={"max_attempts": 3, "mode": "standard"},
-                connect_timeout=10,
-                read_timeout=30,
-            ),
+        sig = (
+            settings.S3_ENDPOINT_URL,
+            settings.S3_ACCESS_KEY_ID,
+            settings.S3_SECRET_ACCESS_KEY,
+            settings.S3_REGION or "us-east-1",
         )
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_sig == sig:
+                return self._cached_client
+            import boto3
+            from botocore.config import Config as BotoConfig
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=settings.S3_ENDPOINT_URL or None,
+                aws_access_key_id=settings.S3_ACCESS_KEY_ID,
+                aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+                region_name=settings.S3_REGION or "us-east-1",
+                config=BotoConfig(
+                    signature_version="s3v4",
+                    retries={"max_attempts": 3, "mode": "standard"},
+                    connect_timeout=10,
+                    read_timeout=30,
+                ),
+            )
+            self._cached_sig = sig
+            return self._cached_client
 
     def _key(self, remote_path: str) -> str:
         prefix = (settings.S3_PREFIX or "").strip("/")

@@ -2250,9 +2250,11 @@ def get_dataset_data(
                 sliced = table.slice(start_in_rg, need).to_pandas()
                 paginated_json_str = sliced.to_json(orient="records", date_format="iso")
                 rows_collected.extend(json.loads(paginated_json_str))
+                del table, sliced, paginated_json_str
                 seen += rg_rows
                 if len(rows_collected) >= limit:
                     break
+            del pf
             paginated = rows_collected
         except Exception as exc:
             logger.error("Error reading cached dataset %s: %s", slug, exc, exc_info=True)

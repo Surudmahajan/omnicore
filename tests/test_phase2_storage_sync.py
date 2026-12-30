@@ -323,3 +323,106 @@ def test_integrity_hash_columns_fit_prefixed_sha256():
     for model in (Dataset, DatasetVersion, CustomDataset):
         length = getattr(model.__table__.c.integrity_hash.type, "length", None)
         assert length is not None and length >= len(sample)
+
+
+# ── 5. OOM & Memory-Leak Safeguards ──────────────────────────────────────────
+
+def test_arduino_connector_streams_json_without_full_doc_load():
+    from electronics_connectors import ArduinoLibrariesConnector
+
+    payload = json.dumps({
+        "libraries": [
+            {
+                "name": "ArduinoJson",
+                "version": "6.21.0",
+                "author": "Benoit",
+                "sentence": "Old",
+                "paragraph": "X" * 600,
+                "architectures": ["*"],
+                "types": ["Contributed"],
+                "extra_unused_blob": "Z" * 1000,
+            },
+            {
+                "name": "ArduinoJson",
+                "version": "7.2.1",
+                "author": "Benoit",
+                "sentence": "Efficient JSON library",
+                "paragraph": "Y" * 500,
+                "architectures": ["avr", "esp32"],
+                "types": ["Contributed"],
+            },
+            {
+                "name": "FastLED",
+                "version": "3.7.0",
+                "author": "Daniel",
+                "sentence": "LED control",
+                "architectures": ["*"],
+                "types": ["Contributed"],
+            },
+        ]
+    }).encode("utf-8")
+
+    class FakeStreamResponse:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def raise_for_status(self):
+            return None
+        def iter_bytes(self, chunk_size=131072):
+            for i in range(0, len(payload), 47):
+                yield payload[i : i + 47]
+
+    conn = ArduinoLibrariesConnector()
+    conn._client.stream = lambda method, url: FakeStreamResponse()
+    res = conn.sync()
+    assert res.success is True
+    assert res.record_count == 2
+    assert conn._client is None  # closed cleanly after sync
+    by_name = {r["library_name"]: r for r in res.records}
+    assert by_name["ArduinoJson"]["version"] == "7.2.1"
+    assert len(by_name["ArduinoJson"]["paragraph"]) <= 300
+    assert by_name["FastLED"]["architectures"] == "*"
+
+
+def test_sync_scheduler_bounds_concurrency_and_caps_cycle(monkeypatch):
+    import sync as sync_mod
+
+    assert sync_mod._SYNC_SEMAPHORE._initial_value == 1
+    assert settings.SYNC_STARTUP_DELAY_SECONDS >= 30
+
+    called: list[str] = []
+    monkeypatch.setattr(sync_mod, "_sync_worker", lambda slug: called.append(slug))
+    monkeypatch.setattr(settings, "SYNC_MAX_PER_CYCLE", 2)
+    monkeypatch.setattr(sync_mod.time, "sleep", lambda _: None)
+
+    sched = sync_mod.SyncScheduler(check_interval_seconds=3600, startup_delay_seconds=0)
+    with patch.object(sync_mod, "db_session") as mock_db_ctx:
+        mock_db = MagicMock()
+        mock_ds = []
+        for s in ("ds-1", "ds-2", "ds-3", "ds-4"):
+            d = MagicMock()
+            d.slug = s
+            d.sync_frequency = "daily"
+            d.next_sync = None
+            mock_ds.append(d)
+        mock_db.query.return_value.filter_by.return_value.filter.return_value.all.return_value = mock_ds
+        mock_db_ctx.return_value.__enter__.return_value = mock_db
+        sched._check_and_sync()
+
+    assert called == ["ds-1", "ds-2"]
+
+
+def test_s3_storage_provider_reuses_cached_client(monkeypatch):
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://s3.example.com")
+    monkeypatch.setattr(settings, "S3_ACCESS_KEY_ID", "ak")
+    monkeypatch.setattr(settings, "S3_SECRET_ACCESS_KEY", "sk")
+    monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
+
+    created = []
+    with patch("boto3.client", side_effect=lambda *a, **kw: created.append(object()) or created[-1]):
+        p = S3StorageProvider()
+        c1 = p._client()
+        c2 = p._client()
+        assert c1 is c2
+        assert len(created) == 1

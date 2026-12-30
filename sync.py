@@ -2,6 +2,7 @@
 OmniCore — Sync Engine
 Manages automatic dataset synchronisation.
 """
+import gc
 import logging
 import threading
 import time
@@ -20,8 +21,8 @@ from utils import Timer, ensure_utc, success_response, utcnow
 
 logger = logging.getLogger("omnicore.sync")
 
-# Bound concurrent manual/scheduled sync threads
-_SYNC_SEMAPHORE = threading.BoundedSemaphore(2)
+# Strictly 1 sync at a time inside the web server so memory never spikes past container limits
+_SYNC_SEMAPHORE = threading.BoundedSemaphore(1)
 
 
 # ── Sync Frequency Helpers ────────────────────────────────────────────────────
@@ -74,6 +75,7 @@ def _sync_worker(dataset_slug: str) -> None:
                     logger.warning("Sync failed for %s; scheduled retry in 1h.", dataset_slug)
     finally:
         _SYNC_SEMAPHORE.release()
+        gc.collect()
 
 
 def sync_dataset(slug: str) -> threading.Thread:
@@ -88,9 +90,18 @@ def sync_dataset(slug: str) -> threading.Thread:
 class SyncScheduler:
     """Background scheduler that wakes periodically and syncs overdue datasets."""
 
-    def __init__(self, check_interval_seconds: Optional[int] = None):
+    def __init__(
+        self,
+        check_interval_seconds: Optional[int] = None,
+        startup_delay_seconds: Optional[int] = None,
+    ):
         interval = check_interval_seconds or max(300, settings.SYNC_INTERVAL_HOURS * 3600)
         self.check_interval = interval
+        self.startup_delay = (
+            settings.SYNC_STARTUP_DELAY_SECONDS
+            if startup_delay_seconds is None
+            else max(0, startup_delay_seconds)
+        )
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -113,6 +124,8 @@ class SyncScheduler:
         logger.info("Sync scheduler stopped.")
 
     def _run(self) -> None:
+        if self.startup_delay > 0:
+            self._stop_event.wait(timeout=self.startup_delay)
         while not self._stop_event.is_set():
             self._check_and_sync()
             self._stop_event.wait(timeout=self.check_interval)
@@ -132,9 +145,18 @@ class SyncScheduler:
                 logger.debug("No datasets due for sync.")
                 return
 
-            logger.info("Syncing %d overdue dataset(s): %s", len(to_sync), to_sync)
-            for slug in to_sync:
-                sync_dataset(slug)
+            cap = max(1, settings.SYNC_MAX_PER_CYCLE)
+            batch = to_sync[:cap]
+            logger.info(
+                "Syncing %d of %d overdue dataset(s) sequentially: %s",
+                len(batch),
+                len(to_sync),
+                batch,
+            )
+            for slug in batch:
+                if self._stop_event.is_set():
+                    break
+                _sync_worker(slug)
                 time.sleep(2)
 
         except Exception as exc:

@@ -5,6 +5,7 @@ Supports full acquisition + 2-way storage mirroring, overdue-only runs, and --dr
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gc
 import json
 import logging
 import sys
@@ -51,7 +52,11 @@ def _dry_run_dataset(slug: str, connector_name: str) -> dict:
     connector = get_connector(connector_name, config={"dataset_slug": slug})
     if not connector:
         return {"slug": slug, "ok": False, "error": f"No connector registered for '{connector_name}'."}
-    result = connector.sync()
+    try:
+        result = connector.sync()
+    finally:
+        connector.close()
+        gc.collect()
     elapsed = round(time.perf_counter() - start, 2)
     return {
         "slug": slug,
@@ -65,7 +70,10 @@ def _dry_run_dataset(slug: str, connector_name: str) -> dict:
 
 def _sync_live_dataset(slug: str) -> dict:
     start = time.perf_counter()
-    ok = run_acquisition(slug)
+    try:
+        ok = run_acquisition(slug)
+    finally:
+        gc.collect()
     elapsed = round(time.perf_counter() - start, 2)
     error_msg = None
     records = 0

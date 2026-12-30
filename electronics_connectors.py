@@ -1,9 +1,68 @@
+import gc
+import json
 import logging
-from typing import Optional
+import os
+import tempfile
+from typing import Iterator, Optional
 
 from connectors import BaseConnector
 
 logger = logging.getLogger("omnicore.connectors.electronics")
+
+
+def _iter_json_array_from_file(file_path: str, array_key: str = "libraries") -> Iterator[dict]:
+    """
+    Stream-parse JSON object items inside `<array_key>: [...]` from a file on disk
+    without loading the entire multi-megabyte JSON document into Python RAM.
+    """
+    decoder = json.JSONDecoder()
+    buf = ""
+    found_array = False
+    chunk_size = 262_144  # 256 KB read buffer
+
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            eof = chunk == ""
+            buf += chunk
+
+            if not found_array:
+                key_idx = buf.find(f'"{array_key}"')
+                if key_idx == -1:
+                    if eof:
+                        return
+                    buf = buf[-(len(array_key) + 16):]
+                    continue
+                bracket_idx = buf.find("[", key_idx)
+                if bracket_idx == -1:
+                    if eof:
+                        return
+                    buf = buf[key_idx:]
+                    continue
+                buf = buf[bracket_idx + 1:]
+                found_array = True
+
+            pos = 0
+            n = len(buf)
+            while True:
+                while pos < n and buf[pos] in " \t\r\n,":
+                    pos += 1
+                if pos >= n:
+                    break
+                if buf[pos] == "]":
+                    return
+                try:
+                    item, next_pos = decoder.raw_decode(buf, pos)
+                    if isinstance(item, dict):
+                        yield item
+                    pos = next_pos
+                except json.JSONDecodeError:
+                    # Need more bytes from file to finish this object
+                    break
+
+            buf = buf[pos:]
+            if eof:
+                return
 
 
 class ArduinoLibrariesConnector(BaseConnector):
@@ -12,17 +71,49 @@ class ArduinoLibrariesConnector(BaseConnector):
 
     def download(self) -> list[dict]:
         logger.info("Downloading Arduino Libraries from %s", self.BASE_URL)
-        resp = self._get(self.BASE_URL)
-        resp.raise_for_status()
-        data = resp.json()
-        libs = data.get("libraries", [])
-        # Keep the latest release entry per library name for a compact, deduplicated catalog
+        tmp_path: Optional[str] = None
         latest_by_name: dict[str, dict] = {}
-        for item in libs:
-            name = item.get("name")
-            if name:
-                latest_by_name[name] = item
-        return list(latest_by_name.values())
+        try:
+            with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".json") as tmp:
+                tmp_path = tmp.name
+                with self._client.stream("GET", self.BASE_URL) as resp:
+                    resp.raise_for_status()
+                    for chunk in resp.iter_bytes(chunk_size=131_072):
+                        if chunk:
+                            tmp.write(chunk)
+
+            # Stream-parse 1 release object at a time and retain only compact catalog fields
+            for item in _iter_json_array_from_file(tmp_path, array_key="libraries"):
+                name = item.get("name")
+                if not name:
+                    continue
+                paragraph = item.get("paragraph")
+                if isinstance(paragraph, str) and len(paragraph) > 300:
+                    paragraph = paragraph[:297] + "..."
+                sentence = item.get("sentence")
+                if isinstance(sentence, str) and len(sentence) > 200:
+                    sentence = sentence[:197] + "..."
+                latest_by_name[name] = {
+                    "name": name,
+                    "version": item.get("version"),
+                    "author": item.get("author"),
+                    "maintainer": item.get("maintainer"),
+                    "sentence": sentence,
+                    "paragraph": paragraph,
+                    "website": item.get("website"),
+                    "category": item.get("category"),
+                    "architectures": item.get("architectures") or [],
+                    "types": item.get("types") or [],
+                }
+            return list(latest_by_name.values())
+        finally:
+            latest_by_name.clear()
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            gc.collect()
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         valid = [r for r in records if r.get("name") and r.get("version")]
