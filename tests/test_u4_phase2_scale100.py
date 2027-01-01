@@ -119,3 +119,69 @@ def test_buildpilot_matches_new_domains(client):
     bp = r_sec.json()["data"]
     assert bp["solution_pack"] == "cybersecurity-intel-pack"
     assert bp["url_to_api_failover"]["recommended"] is False
+
+
+def test_f1_standings_fallback_to_previous_season():
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    calls = []
+
+    def _fake_get(url, **kwargs):
+        calls.append(url)
+        if "/current/driverStandings.json" in url:
+            return _FakeResp({"MRData": {"StandingsTable": {"season": "2027", "StandingsLists": []}}})
+        if "/2026/driverStandings.json" in url:
+            return _FakeResp({
+                "MRData": {
+                    "StandingsTable": {
+                        "season": "2026",
+                        "StandingsLists": [{
+                            "DriverStandings": [{
+                                "position": "1",
+                                "points": "400",
+                                "wins": "8",
+                                "Driver": {"givenName": "Lando", "familyName": "Norris", "nationality": "British"},
+                                "Constructors": [{"name": "McLaren"}],
+                            }]
+                        }],
+                    }
+                }
+            })
+        if "/current/constructorStandings.json" in url:
+            return _FakeResp({"MRData": {"StandingsTable": {"season": "2027", "StandingsLists": []}}})
+        if "/2026/constructorStandings.json" in url:
+            return _FakeResp({
+                "MRData": {
+                    "StandingsTable": {
+                        "season": "2026",
+                        "StandingsLists": [{
+                            "ConstructorStandings": [{
+                                "position": "1",
+                                "points": "700",
+                                "wins": "14",
+                                "Constructor": {"name": "McLaren", "nationality": "British"},
+                            }]
+                        }],
+                    }
+                }
+            })
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    drv = get_connector("f1-drivers")
+    con = get_connector("f1-constructors")
+    with patch.object(drv, "_get", side_effect=_fake_get), patch.object(con, "_get", side_effect=_fake_get):
+        d_rows = drv.normalize(drv.validate(drv.download())[0])
+        c_rows = con.normalize(con.validate(con.download())[0])
+
+    assert len(d_rows) == 1 and d_rows[0]["driver"] == "Lando Norris"
+    assert len(c_rows) == 1 and c_rows[0]["constructor"] == "McLaren"
+    assert any("/2026/driverStandings.json" in u for u in calls)
+    assert any("/2026/constructorStandings.json" in u for u in calls)

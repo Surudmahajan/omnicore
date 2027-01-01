@@ -7,6 +7,7 @@ import csv
 import io
 import os
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from typing import Optional
 
 from connectors import BaseConnector
@@ -1245,14 +1246,34 @@ class OpenFdaEventsConnector(BaseConnector):
         return out
 
 
-class F1DriverStandingsConnector(BaseConnector):
-    name = "f1-drivers"
+class _F1StandingsBase(BaseConnector):
+    """Shared Jolpica Ergast F1 standings connector with off-season fallback."""
+
+    endpoint: str = ""
+    list_key: str = ""
+
+    def _fetch_standings(self, season: str) -> tuple[list[dict], Optional[str]]:
+        resp = self._get(f"https://api.jolpi.ca/ergast/f1/{season}/{self.endpoint}.json")
+        resp.raise_for_status()
+        table = (resp.json().get("MRData") or {}).get("StandingsTable") or {}
+        return table.get("StandingsLists") or [], table.get("season")
 
     def download(self) -> list[dict]:
-        resp = self._get("https://api.jolpi.ca/ergast/f1/current/driverStandings.json")
-        resp.raise_for_status()
-        lists = (resp.json().get("MRData") or {}).get("StandingsTable", {}).get("StandingsLists", [])
-        return lists[0].get("DriverStandings", []) if lists else []
+        lists, api_season = self._fetch_standings("current")
+        if not lists:
+            # New calendar year rolls `current` over before round 1; fall back to prior completed season.
+            base_year = int(api_season) if str(api_season or "").isdigit() else datetime.now(timezone.utc).year
+            for prev_year in (base_year - 1, base_year - 2):
+                lists, _ = self._fetch_standings(str(prev_year))
+                if lists:
+                    break
+        return lists[0].get(self.list_key, []) if lists else []
+
+
+class F1DriverStandingsConnector(_F1StandingsBase):
+    name = "f1-drivers"
+    endpoint = "driverStandings"
+    list_key = "DriverStandings"
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         return [r for r in records if isinstance(r, dict) and r.get("Driver")], []
@@ -1271,14 +1292,10 @@ class F1DriverStandingsConnector(BaseConnector):
         ]
 
 
-class F1ConstructorStandingsConnector(BaseConnector):
+class F1ConstructorStandingsConnector(_F1StandingsBase):
     name = "f1-constructors"
-
-    def download(self) -> list[dict]:
-        resp = self._get("https://api.jolpi.ca/ergast/f1/current/constructorStandings.json")
-        resp.raise_for_status()
-        lists = (resp.json().get("MRData") or {}).get("StandingsTable", {}).get("StandingsLists", [])
-        return lists[0].get("ConstructorStandings", []) if lists else []
+    endpoint = "constructorStandings"
+    list_key = "ConstructorStandings"
 
     def validate(self, records: list[dict]) -> tuple[list[dict], list[str]]:
         return [r for r in records if isinstance(r, dict) and r.get("Constructor")], []
