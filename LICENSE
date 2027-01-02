@@ -1,0 +1,30 @@
+Proprietary Source-Available Evaluation & Portfolio License
+Copyright (c) 2026-2027 Surud Mahajan (Team CodeCatalyst / Univo Ecosystem).
+All Rights Reserved.
+
+1. Grant of Evaluation Rights
+Permission is hereby granted, free of charge, to any individual (including technical
+recruiters, hiring managers, students, and researchers) to view, clone, and run this
+source code locally strictly for non-commercial evaluation, portfolio inspection, and
+educational review.
+
+2. Restrictions
+Without explicit prior written permission from the Copyright Holder, you may NOT:
+  (a) Use this software, its source code, UI assets, or compiled binaries for any
+      commercial purpose, paid product, or revenue-generating service;
+  (b) Host, deploy, or operate a public, hosted, or SaaS instance of this software
+      (modified or unmodified) for third-party users;
+  (c) Redistribute, sublicense, sell, or publish derivative works, installers, or
+      rebranded copies as your own product;
+  (d) Remove or alter copyright notices, attribution, or security/robots guardrails.
+
+3. Third-Party Services & Dependencies
+Separate open-source dependencies remain governed by their respective upstream licenses.
+API credentials, datasets synced to external storage, and hosted service quotas are not
+included in this repository.
+
+4. Disclaimer of Warranty
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
