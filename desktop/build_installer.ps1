@@ -1,12 +1,13 @@
+param([switch]$SkipDesktopBuild)
 # Build Windows Setup Installer (OmniCoreSetup.exe) via Inno Setup 6
 $ErrorActionPreference = "Stop"
 $BackendDir = Split-Path -Parent $PSScriptRoot
 Set-Location $BackendDir
 
 $ExePath = Join-Path $BackendDir "dist\OmniCore\OmniCore.exe"
-if (-not (Test-Path $ExePath)) {
-    Write-Host "OmniCore.exe not found yet; running build_desktop.ps1 first..."
-    & powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\build_desktop.ps1"
+if (-not $SkipDesktopBuild -or -not (Test-Path $ExePath)) {
+    Write-Host "Building standalone desktop bundle via build_desktop.ps1..."
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\build_desktop.ps1"
 }
 
 $IsccCandidates = @(
