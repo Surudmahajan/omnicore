@@ -161,7 +161,7 @@ def admin_list_users(
 
 class AdminUpdateUserRequest(BaseModel):
     role: Optional[str] = Field(None, pattern="^(user|admin)$")
-    plan_tier: Optional[str] = Field(None, pattern="^(free|pro|enterprise|exempt)$")
+    plan_tier: Optional[str] = Field(None, pattern="^(free|pro|max|enterprise|exempt)$")
     is_active: Optional[bool] = None
     is_test_user: Optional[bool] = None
     force_reassign_test_user: bool = False
@@ -194,9 +194,11 @@ def admin_update_user(
         target.role = body.role
         changes["role"] = body.role
 
-    if body.plan_tier is not None and body.plan_tier != target.plan_tier:
-        target.plan_tier = body.plan_tier
-        changes["plan_tier"] = body.plan_tier
+    if body.plan_tier is not None:
+        normalized_tier = "enterprise" if body.plan_tier == "max" else body.plan_tier
+        if normalized_tier != target.plan_tier:
+            target.plan_tier = normalized_tier
+            changes["plan_tier"] = normalized_tier
 
     if body.is_active is not None and body.is_active != target.is_active:
         if target.id == current_user.id and not body.is_active:

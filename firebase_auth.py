@@ -191,6 +191,13 @@ def _unique_username(db: Session, base_hint: str) -> str:
     return candidate
 
 
+def _is_configured_admin(email: str, email_verified: bool) -> bool:
+    if not email_verified or not email:
+        return False
+    admin_emails = {e.strip().lower() for e in (settings.ADMIN_EMAILS or "").split(",") if e.strip()}
+    return email.strip().lower() in admin_emails
+
+
 def upsert_firebase_user(db: Session, identity: FirebaseIdentity) -> tuple[User, bool, Optional[str], Optional[str]]:
     """
     Find or provision an OmniCore User mapped to a verified Firebase identity.
@@ -198,12 +205,16 @@ def upsert_firebase_user(db: Session, identity: FirebaseIdentity) -> tuple[User,
     """
     from auth import DEFAULT_API_KEY_SCOPES, hash_password
 
+    should_be_admin = _is_configured_admin(identity.email, identity.email_verified)
+
     user = db.query(User).filter_by(firebase_uid=identity.uid).first()
     if user is not None:
         if not user.is_active:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive.")
         user.auth_provider = identity.provider[:32]
         user.is_verified = user.is_verified or identity.email_verified
+        if should_be_admin and user.role != "admin":
+            user.role = "admin"
         user.last_login = utcnow()
         return user, False, None, None
 
@@ -220,10 +231,11 @@ def upsert_firebase_user(db: Session, identity: FirebaseIdentity) -> tuple[User,
         existing_by_email.firebase_uid = identity.uid
         existing_by_email.auth_provider = identity.provider[:32]
         existing_by_email.is_verified = True
+        if should_be_admin and existing_by_email.role != "admin":
+            existing_by_email.role = "admin"
         existing_by_email.last_login = utcnow()
         return existing_by_email, False, None, None
 
-    admin_emails = {e.strip().lower() for e in (settings.ADMIN_EMAILS or "").split(",") if e.strip()}
     username_hint = identity.name or identity.email.split("@")[0]
     user = User(
         email=identity.email,
@@ -231,7 +243,7 @@ def upsert_firebase_user(db: Session, identity: FirebaseIdentity) -> tuple[User,
         password_hash=hash_password(secrets.token_urlsafe(32)),
         firebase_uid=identity.uid,
         auth_provider=identity.provider[:32],
-        role="admin" if identity.email in admin_emails else "user",
+        role="admin" if should_be_admin else "user",
         is_verified=identity.email_verified,
         last_login=utcnow(),
     )
