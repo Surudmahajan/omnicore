@@ -13,13 +13,14 @@ from typing import Optional
 
 import jwt
 from jwt.exceptions import InvalidTokenError
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from config import settings
 from database import get_db
+from firebase_auth import firebase_configured, upsert_firebase_user, verify_firebase_token
 from models import APIKey, AuditEvent, RefreshToken, User, _iso_utc
 from rate_limit import get_client_ip, limiter
 from utils import (
@@ -140,30 +141,68 @@ def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-# ── Bearer Security Dependencies ──────────────────────────────────────────────
+# ── Bearer + HttpOnly Cookie Security Dependencies ────────────────────────────
 
 _bearer = HTTPBearer(auto_error=False)
+_SESSION_COOKIE = "omnicore_session"
+
+
+def _set_session_cookie(response: Response, access_token: str) -> None:
+    response.set_cookie(
+        key=_SESSION_COOKIE,
+        value=access_token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.is_production,
+        path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=_SESSION_COOKIE, path="/")
+
+
+def _extract_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials]) -> Optional[str]:
+    if credentials and credentials.credentials:
+        return credentials.credentials
+    return request.cookies.get(_SESSION_COOKIE)
 
 
 def _authenticate_jwt(token: str, db: Session) -> User:
-    payload = decode_token(token)
-    if payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access token required.",
-        )
-    user = db.query(User).filter_by(id=payload.get("sub"), is_active=True).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found.",
-        )
-    if payload.get("tv") != user.token_version:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session has been invalidated.",
-        )
-    return user
+    try:
+        payload = decode_token(token)
+        if payload.get("type") != "access":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Access token required.",
+            )
+        user = db.query(User).filter_by(id=payload.get("sub"), is_active=True).first()
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found.",
+            )
+        if payload.get("tv") != user.token_version:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has been invalidated.",
+            )
+        return user
+    except HTTPException:
+        # Allow direct Firebase ID tokens when configured (Univo / Verbatim / Desktop SSO)
+        if firebase_configured():
+            try:
+                hdr = jwt.get_unverified_header(token)
+            except Exception:
+                hdr = {}
+            if hdr.get("alg") == "RS256":
+                identity = verify_firebase_token(token)
+                user, _, _, _ = upsert_firebase_user(db, identity)
+                db.commit()
+                db.refresh(user)
+                return user
+        raise
 
 
 def _authenticate_api_key(token: str, db: Session, required_scope: str = "datasets:read") -> User:
@@ -200,26 +239,28 @@ def _authenticate_api_key(token: str, db: Session, required_scope: str = "datase
 
 
 def get_current_session_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> User:
     """
-    JWT-only dependency for account, key management, and privileged routes.
+    JWT/Firebase/HttpOnly-cookie session dependency for account and privileged routes.
     API keys are rejected here.
     """
-    if not credentials:
+    token = _extract_token(request, credentials)
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if credentials.credentials.startswith("omni_"):
+    if token.startswith("omni_"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session JWT required for this operation.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return _authenticate_jwt(credentials.credentials, db)
+    return _authenticate_jwt(token, db)
 
 
 def get_current_user(
@@ -227,10 +268,10 @@ def get_current_user(
     db: Session = Depends(get_db),
 ) -> User:
     """
-    FastAPI dependency — resolves user from either a JWT access token
+    FastAPI dependency — resolves user from a JWT/Firebase Bearer token
     or a scoped OmniCore API key (omni_*).
     """
-    if not credentials:
+    if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
@@ -250,9 +291,12 @@ def get_current_user_optional(
     Returns None when no Authorization header is sent.
     If credentials ARE provided, they must be valid (invalid/expired tokens raise 401).
     """
-    if not credentials:
+    if not credentials or not credentials.credentials:
         return None
-    return get_current_user(credentials, db)
+    token = credentials.credentials
+    if token.startswith("omni_"):
+        return _authenticate_api_key(token, db, required_scope="datasets:read")
+    return _authenticate_jwt(token, db)
 
 
 def require_role(*roles: str):
@@ -274,13 +318,13 @@ DEFAULT_API_KEY_SCOPES = ["datasets:read", "mcp:access"]
 
 def require_scope(required_scope: str):
     """
-    FastAPI dependency — authenticates JWT session OR omni_ API key carrying `required_scope`.
+    FastAPI dependency — authenticates Bearer JWT/Firebase token OR omni_ API key carrying `required_scope`.
     """
     def _dep(
         credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
         db: Session = Depends(get_db),
     ) -> User:
-        if not credentials:
+        if not credentials or not credentials.credentials:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required.",
@@ -295,6 +339,9 @@ def require_scope(required_scope: str):
 
 
 # ── Pydantic Schemas ──────────────────────────────────────────────────────────
+
+class FirebaseAuthRequest(BaseModel):
+    id_token: Optional[str] = Field(None, min_length=20, max_length=8192)
 
 class RegisterRequest(BaseModel):
     email: str = Field(..., max_length=254)
@@ -635,8 +682,143 @@ def refresh_token(request: Request, body: RefreshRequest, db: Session = Depends(
     )
 
 
+@router.get("/firebase-config")
+def firebase_web_config():
+    """Return non-secret Firebase Web App config so Univo/OmniCore frontends stay aligned."""
+    configured = bool(
+        (settings.FIREBASE_PROJECT_ID or "").strip()
+        and (settings.FIREBASE_WEB_API_KEY or "").strip()
+        and (settings.FIREBASE_WEB_APP_ID or "").strip()
+    )
+    return success_response(
+        data={
+            "configured": configured,
+            "apiKey": settings.FIREBASE_WEB_API_KEY or "",
+            "authDomain": settings.FIREBASE_WEB_AUTH_DOMAIN or "",
+            "projectId": settings.FIREBASE_PROJECT_ID or "",
+            "appId": settings.FIREBASE_WEB_APP_ID or "",
+            "univoUrl": settings.UNIVO_APP_URL,
+        }
+    )
+
+
+def _complete_firebase_signin(
+    request: Request,
+    response: Response,
+    body: Optional[FirebaseAuthRequest],
+    credentials: Optional[HTTPAuthorizationCredentials],
+    db: Session,
+) -> dict:
+    from billing import get_user_usage_summary
+
+    with Timer() as t:
+        raw_token = ((body.id_token if body else None) or (credentials.credentials if credentials else None) or "").strip()
+        identity = verify_firebase_token(raw_token)
+        user, created_new, raw_key, key_prefix = upsert_firebase_user(db, identity)
+
+        refresh_raw = create_opaque_refresh_token()
+        rt = RefreshToken(
+            user_id=user.id,
+            family_id=str(uuid.uuid4()),
+            token_hash=_hash_token(refresh_raw),
+            expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        db.add(rt)
+        record_audit_event(
+            db,
+            action="auth.firebase_register" if created_new else "auth.firebase_login",
+            actor_id=user.id,
+            actor_ip=get_client_ip(request),
+            target_type="user",
+            target_id=user.id,
+            detail=f"provider={identity.provider}",
+        )
+        db.commit()
+        db.refresh(user)
+
+        access_token = create_access_token(user)
+        _set_session_cookie(response, access_token)
+
+        api_keys = (
+            db.query(APIKey)
+            .filter_by(user_id=user.id, is_active=True)
+            .order_by(APIKey.created_at.desc())
+            .all()
+        )
+        data: dict = {
+            "user": {
+                "id": user.id,
+                "email": user.email,
+                "username": user.username,
+                "firebase_uid": user.firebase_uid,
+                "auth_provider": user.auth_provider,
+                "role": user.role,
+                "plan_tier": user.plan_tier,
+                "is_test_user": user.is_test_user,
+                "is_subscription_exempt": user.is_subscription_exempt,
+                "is_verified": user.is_verified,
+                "created_at": _iso_utc(user.created_at),
+                "last_login": _iso_utc(user.last_login),
+            },
+            "access_token": access_token,
+            "refresh_token": refresh_raw,
+            "token_type": "bearer",
+            "created_new": created_new,
+            "billing": get_user_usage_summary(db, user),
+            "api_keys": [
+                {
+                    "id": k.id,
+                    "name": k.name,
+                    "key_prefix": k.key_prefix,
+                    "scopes": k.scopes_list,
+                    "expires_at": _iso_utc(k.expires_at),
+                    "usage_count": k.usage_count,
+                    "last_used": _iso_utc(k.last_used),
+                    "created_at": _iso_utc(k.created_at),
+                }
+                for k in api_keys
+            ],
+        }
+        if raw_key:
+            data["api_key"] = raw_key
+            data["api_key_prefix"] = key_prefix
+
+    return success_response(
+        data=data,
+        message="Signed in with Univo Firebase identity.",
+        execution_time_ms=t.elapsed_ms,
+    )
+
+
+@router.post("/firebase")
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def firebase_sign_in(
+    request: Request,
+    response: Response,
+    body: Optional[FirebaseAuthRequest] = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    db: Session = Depends(get_db),
+):
+    """Verify a Firebase ID token server-side, sync User + quotas, and issue an HttpOnly session cookie."""
+    return _complete_firebase_signin(request, response, body, credentials, db)
+
+
+@router.post("/univo-handoff")
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+def univo_handoff(
+    request: Request,
+    response: Response,
+    body: Optional[FirebaseAuthRequest] = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    db: Session = Depends(get_db),
+):
+    """Univo ecosystem cross-app SSO handoff endpoint (verified server-side via Firebase Admin SDK)."""
+    return _complete_firebase_signin(request, response, body, credentials, db)
+
+
 @router.post("/logout")
 def logout(
+    response: Response,
     body: RefreshRequest,
     current_user: User = Depends(get_current_session_user),
     db: Session = Depends(get_db),
@@ -650,6 +832,7 @@ def logout(
         rt.revoked = True
         rt.revoked_at = utcnow()
         db.commit()
+    _clear_session_cookie(response)
     return success_response(message="Logged out successfully.")
 
 

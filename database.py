@@ -102,4 +102,19 @@ def init_db() -> None:
     Called once at application startup.
     """
     import models  # noqa: F401 — import triggers table registration
+    from sqlalchemy import text
+
     Base.metadata.create_all(bind=engine)
+    # Safe additive column migrations for existing deployments before Alembic runs
+    with engine.begin() as conn:
+        if settings.database_url.startswith("sqlite"):
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+            if "firebase_uid" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN firebase_uid VARCHAR(128)"))
+            if "auth_provider" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN auth_provider VARCHAR(32) NOT NULL DEFAULT 'local'"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))
+        else:
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid VARCHAR(128)"))
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) NOT NULL DEFAULT 'local'"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))

@@ -39,5 +39,12 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\desktop\omnicore.ico"; Tasks: desktopicon
 
+[Registry]
+; Register omnicore:// protocol per-user for Univo browser-to-desktop launch handoff
+Root: HKCU; Subkey: "Software\Classes\omnicore"; ValueType: string; ValueName: ""; ValueData: "URL:OmniCore Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\omnicore"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\omnicore\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
+Root: HKCU; Subkey: "Software\Classes\omnicore\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

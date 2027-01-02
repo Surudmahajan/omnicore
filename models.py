@@ -41,6 +41,8 @@ class User(Base):
     email = Column(String(255), unique=True, nullable=False, index=True)
     username = Column(String(100), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
+    firebase_uid = Column(String(128), unique=True, nullable=True, index=True)
+    auth_provider = Column(String(32), default="local", nullable=False)
     role = Column(String(20), default="user", nullable=False, index=True)
     plan_tier = Column(String(30), default="free", nullable=False)       # free / pro / enterprise / exempt
     is_test_user = Column(Boolean, default=False, nullable=False)        # strictly 1 allowed via partial unique index

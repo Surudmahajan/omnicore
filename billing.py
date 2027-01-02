@@ -37,6 +37,8 @@ def get_effective_plan(user: User) -> str:
     if user.is_test_user or user.role == "admin":
         return "exempt"
     tier = (user.plan_tier or "free").strip().lower()
+    if tier == "max":
+        return "enterprise"
     if tier in ("pro", "enterprise", "exempt"):
         return tier
     return "free"
@@ -270,7 +272,7 @@ def _validate_redirect_url(raw_url: Optional[str], fallback: str) -> str:
 # ── Billing Routes ────────────────────────────────────────────────────────────
 
 class CheckoutRequest(BaseModel):
-    plan_tier: str = Field(..., pattern="^(pro|enterprise)$")
+    plan_tier: str = Field(..., pattern="^(pro|max|enterprise)$")
     success_url: Optional[str] = Field(None, max_length=500)
     cancel_url: Optional[str] = Field(None, max_length=500)
 

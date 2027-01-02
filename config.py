@@ -83,6 +83,15 @@ class Settings(BaseSettings):
     # Comma-separated list of allowed origins
     ALLOWED_ORIGINS: str = "http://localhost:3000"
 
+    # ── Firebase Server-Side Auth (Shared Univo Identity) ─────────────────────
+    FIREBASE_PROJECT_ID: Optional[str] = None
+    FIREBASE_CLIENT_EMAIL: Optional[str] = None
+    FIREBASE_PRIVATE_KEY: Optional[str] = None
+    FIREBASE_WEB_API_KEY: Optional[str] = None
+    FIREBASE_WEB_AUTH_DOMAIN: Optional[str] = None
+    FIREBASE_WEB_APP_ID: Optional[str] = None
+    UNIVO_APP_URL: str = "http://localhost:5173"
+
     # ── Rate Limiting ─────────────────────────────────────────────────────────
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_AUTH: str = "5 per 15 minutes"

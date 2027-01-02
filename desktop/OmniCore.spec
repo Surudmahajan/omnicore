@@ -35,6 +35,7 @@ hiddenimports = [
     "admin",
     "billing",
     "desktop_bridge",
+    "firebase_auth",
     "url_extractor",
     "mcp_server",
     "storage",

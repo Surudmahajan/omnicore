@@ -11,9 +11,13 @@ import json
 import logging
 import os
 from pathlib import Path
+import secrets
+import time
 from typing import Any, Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -526,4 +530,100 @@ def desktop_update_check():
             "release_url": release_url,
             "checked_source": "local",
         }
+    )
+
+
+_DESKTOP_OAUTH_STATES: dict[str, float] = {}
+
+
+def _issue_desktop_state() -> str:
+    now = time.time()
+    for k, exp in list(_DESKTOP_OAUTH_STATES.items()):
+        if exp < now:
+            _DESKTOP_OAUTH_STATES.pop(k, None)
+    if len(_DESKTOP_OAUTH_STATES) >= 64:
+        _DESKTOP_OAUTH_STATES.pop(next(iter(_DESKTOP_OAUTH_STATES)), None)
+    state = secrets.token_urlsafe(24)
+    _DESKTOP_OAUTH_STATES[state] = now + 600.0
+    return state
+
+
+def _consume_desktop_state(state: str) -> bool:
+    exp = _DESKTOP_OAUTH_STATES.pop((state or "").strip(), None)
+    return exp is not None and exp >= time.time()
+
+
+@router.get("/firebase-start")
+def desktop_firebase_start(request: Request):
+    """Create a short-lived CSRF state and return Univo browser sign-in URL for Desktop loopback."""
+    _require_desktop_mode()
+    state = _issue_desktop_state()
+    base = str(request.base_url).rstrip("/")
+    callback_url = f"{base}/api/v1/desktop/firebase-callback"
+    univo_base = (settings.UNIVO_APP_URL or "http://localhost:5173").rstrip("/")
+    authorize_url = (
+        f"{univo_base}/#/desktop-auth"
+        f"?app=omnicore&callback={quote(callback_url, safe='')}&state={quote(state, safe='')}"
+    )
+    return success_response(
+        data={"state": state, "callback_url": callback_url, "authorize_url": authorize_url}
+    )
+
+
+@router.post("/firebase-callback")
+def desktop_firebase_callback(
+    id_token: str = Form(..., min_length=20, max_length=8192),
+    state: str = Form(..., min_length=8, max_length=256),
+    db: Session = Depends(get_db),
+):
+    """
+    Browser loopback callback from Univo `/#/desktop-auth`.
+    Validates one-time CSRF state, verifies Firebase token via OmniCore Cloud (or Firebase),
+    persists local cloud_session.json, and mirrors the account to local SQLite.
+    """
+    remote = _require_desktop_mode()
+    if not _consume_desktop_state(state):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or expired desktop auth state.")
+
+    cloud_data = None
+    if remote:
+        cloud_data = try_cloud_auth("firebase", {"id_token": id_token})
+
+    if cloud_data is not None:
+        c_user = cloud_data.get("user") or {}
+        sync_cloud_user_to_local_db(
+            db,
+            email=c_user.get("email", ""),
+            username=c_user.get("username", "univo_user"),
+            cloud_user=c_user,
+        )
+    else:
+        from firebase_auth import upsert_firebase_user, verify_firebase_token
+        identity = verify_firebase_token(id_token)
+        local_user, _, _, _ = upsert_firebase_user(db, identity)
+        db.commit()
+        db.refresh(local_user)
+        save_cloud_session(
+            {
+                "remote_url": remote or "local",
+                "user": {
+                    "id": local_user.id,
+                    "email": local_user.email,
+                    "username": local_user.username,
+                    "role": local_user.role,
+                    "plan_tier": local_user.plan_tier,
+                },
+            }
+        )
+
+    return HTMLResponse(
+        content=(
+            "<!doctype html><html><body style='font-family:system-ui;background:#0d0e11;color:#f5f5f5;"
+            "display:grid;place-items:center;min-height:100vh;margin:0'>"
+            "<div style='max-width:420px;padding:28px;border:1px solid #2b2d36;border-radius:16px;text-align:center'>"
+            "<h2 style='margin:0 0 8px'>OmniCore Desktop Connected</h2>"
+            "<p style='opacity:.8;margin:0'>You are signed in with Univo Firebase Identity. "
+            "You can close this browser tab and return to OmniCore.</p>"
+            "</div></body></html>"
+        )
     )

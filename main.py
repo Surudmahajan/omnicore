@@ -170,10 +170,11 @@ async def security_and_limits_middleware(request: Request, call_next):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "img-src 'self' data: https:; "
-        "script-src 'self'; "
+        "script-src 'self' https://apis.google.com https://accounts.google.com; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
-        "connect-src 'self'; "
+        "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com; "
+        "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; "
         "frame-ancestors 'none'; "
         "object-src 'none'; "
         "base-uri 'self';"
