@@ -5,6 +5,7 @@ Packages the standalone Windows desktop app with custom icon while explicitly
 excluding developer .env files, local databases, caches, and test suites.
 """
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = Path(SPECPATH).parent
 
@@ -14,6 +15,10 @@ datas = [
     (str(ROOT / "alembic"), "alembic"),
     (str(ROOT / "desktop" / "omnicore.ico"), "desktop"),
 ]
+datas += collect_data_files("trafilatura")
+datas += collect_data_files("htmldate")
+datas += collect_data_files("courlan")
+datas += collect_data_files("dateparser")
 
 hiddenimports = [
     "uvicorn.logging",
@@ -22,6 +27,13 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "argon2",
     "bs4",
+    "lxml",
+    "lxml.etree",
+    "lxml.html",
+    "trafilatura",
+    "htmldate",
+    "courlan",
+    "dateparser",
     "pyarrow.parquet",
     "pandas",
     "sqlite3",

@@ -1,13 +1,15 @@
 """
-OmniCore — URL-to-API Lightweight Extractor (/api/v1/my-datasets/*)
+OmniCore — URL-to-API Structured Extractor (/api/v1/my-datasets/*)
 Legal public surface-data extractor with strict SSRF defense, robots.txt compliance,
-login/CAPTCHA/paywall refusal, AI/CSS schema extraction, Parquet serialization via
-2-way StorageProvider, and tenant-isolated REST API serving.
+login/CAPTCHA/paywall refusal, Trafilatura + embedded JSON + repeating card-grid
+snapping + pruned-DOM AI extraction, optional Desktop Edge JS escalation, Parquet
+serialization via 2-way StorageProvider, and tenant-isolated REST/JSON/CSV serving.
 """
+import csv
+import io
 import ipaddress
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import shutil
@@ -19,7 +21,7 @@ from urllib.robotparser import RobotFileParser
 import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -31,7 +33,7 @@ from ai_router import ai_router
 from auth import get_current_session_user, get_current_user, record_audit_event
 from config import settings
 from database import get_db
-from models import CustomDataset, UsageStat, User, _iso_utc
+from models import CustomDataset, UsageStat, User
 from rate_limit import get_client_ip, limiter
 from storage import storage_manager
 from utils import Timer, paginate, success_response, utcnow
@@ -129,7 +131,6 @@ def _check_robots_txt(client: httpx.Client, url: str) -> None:
     except ExtractionBlockedError:
         raise
     except Exception:
-        # Missing or unreachable robots.txt does not block public surface reading
         return
 
 
@@ -139,7 +140,11 @@ def safe_fetch_public_surface(url: str) -> tuple[bytes, str]:
     robots.txt check, and login/anti-bot refusal.
     """
     current_url = validate_public_http_url(url)
-    headers = {"User-Agent": "OmniCoreBot/2.0 (Legal Public Surface Extractor)"}
+    headers = {
+        "User-Agent": "OmniCoreBot/2.0 (+https://omnicoreapi.onrender.com; public-data-extractor)",
+        "Accept": "text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
     with httpx.Client(
         timeout=settings.EXTRACTOR_TIMEOUT_SECONDS,
@@ -200,33 +205,69 @@ def _norm_key(raw: str, idx: int) -> str:
     return cleaned[:64] or f"col_{idx}"
 
 
+def _flatten_dict(item: dict, *, max_len: int = 500) -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for k, v in item.items():
+        key = str(k).strip()[:80]
+        if not key:
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            flat[key] = v[:max_len] if isinstance(v, str) else v
+        elif isinstance(v, dict):
+            # Flatten one level of small nested dicts cleanly (e.g. price: {amount, currency})
+            for sk, sv in list(v.items())[:6]:
+                if isinstance(sv, (str, int, float, bool)) or sv is None:
+                    flat[f"{key}_{sk}"[:80]] = sv[:max_len] if isinstance(sv, str) else sv
+            if not any(fk.startswith(f"{key}_") for fk in flat):
+                flat[key] = json.dumps(v, ensure_ascii=False)[:max_len]
+        else:
+            flat[key] = json.dumps(v, ensure_ascii=False)[:max_len]
+    return flat
+
+
+def _find_best_record_list(node: Any, depth: int = 0) -> list[dict]:
+    """Recursively find the richest list of uniform dicts inside nested JSON payloads."""
+    if depth > 6:
+        return []
+    best: list[dict] = []
+    if isinstance(node, list):
+        dict_items = [x for x in node[:1000] if isinstance(x, dict) and len(x) >= 2]
+        if len(dict_items) >= 2:
+            best = dict_items
+        for item in node[:15]:
+            sub = _find_best_record_list(item, depth + 1)
+            if len(sub) > len(best):
+                best = sub
+        return best
+
+    if isinstance(node, dict):
+        # Prioritize canonical collection keys first
+        for key in ("data", "items", "results", "records", "entries", "rows", "products", "articles", "list"):
+            val = node.get(key)
+            if isinstance(val, list):
+                dict_items = [x for x in val[:1000] if isinstance(x, dict) and len(x) >= 1]
+                if len(dict_items) > len(best):
+                    best = dict_items
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                sub = _find_best_record_list(val, depth + 1)
+                if len(sub) > len(best):
+                    best = sub
+    return best
+
+
 def _extract_json_records(text: str) -> list[dict]:
     data = json.loads(text)
     if isinstance(data, list):
-        items = data
+        items = [x for x in data[:1000] if isinstance(x, dict)]
     elif isinstance(data, dict):
-        items = None
-        for k in ("data", "items", "results", "records", "entries", "rows"):
-            if isinstance(data.get(k), list):
-                items = data[k]
-                break
-        if items is None:
-            items = [data]
+        items = _find_best_record_list(data) or [data]
     else:
         return []
-
-    records = []
-    for item in items[:1000]:
-        if isinstance(item, dict):
-            flat = {}
-            for k, v in item.items():
-                flat[str(k)] = v if isinstance(v, (str, int, float, bool)) or v is None else json.dumps(v)
-            records.append(flat)
-    return records
+    return [_flatten_dict(item) for item in items[:500] if isinstance(item, dict) and item]
 
 
 def _extract_rss_atom(text: str) -> list[dict]:
-    # Strip DTD/ENTITY declarations safely before parsing XML
     safe_xml = re.sub(r"<!DOCTYPE[^>]*>", "", text, flags=re.IGNORECASE)
     safe_xml = re.sub(r"<!ENTITY[^>]*>", "", safe_xml, flags=re.IGNORECASE)
     root = ET.fromstring(safe_xml)
@@ -246,32 +287,121 @@ def _extract_rss_atom(text: str) -> list[dict]:
     return records
 
 
+def _extract_embedded_json(soup: BeautifulSoup) -> list[dict]:
+    """Pull structured lists from __NEXT_DATA__, __NUXT__, or application/json script blobs."""
+    best: list[dict] = []
+    for script in soup.find_all("script"):
+        stype = (script.get("type") or "").lower()
+        sid = (script.get("id") or "").lower()
+        if sid not in ("__next_data__", "__nuxt_data__") and "json" not in stype:
+            continue
+        if "ld+json" in stype:
+            continue
+        raw = (script.string or script.get_text() or "").strip()
+        if len(raw) < 20 or len(raw) > 1_500_000:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        found = _find_best_record_list(obj)
+        if len(found) > len(best):
+            best = found
+    return [_flatten_dict(item) for item in best[:500]]
+
+
 def _extract_html_tables(soup: BeautifulSoup) -> list[dict]:
     best_rows: list[dict] = []
     for table in soup.find_all("table"):
+        # Skip layout wrapper tables that nest child tables inside themselves
+        if table.find("table") is not None:
+            continue
         tr_list = table.find_all("tr")
         if len(tr_list) < 2:
             continue
 
-        header_cells = tr_list[0].find_all(["th", "td"])
-        headers = [_norm_key(c.get_text(" ", strip=True), idx) for idx, c in enumerate(header_cells)]
+        thead = table.find("thead")
+        header_row = (thead.find("tr") if thead else None) or tr_list[0]
+        header_cells = header_row.find_all(["th", "td"])
+        has_th = bool(header_row.find_all("th"))
+        raw_header_texts = [c.get_text(" ", strip=True) for c in header_cells]
+        headers = [_norm_key(t, idx) for idx, t in enumerate(raw_header_texts)]
         if len(headers) < 2:
             continue
+        # Layout tables without <th> often put whole sentences or empty cells in row 0
+        if not has_th and max((len(t) for t in raw_header_texts), default=0) > 45:
+            continue
 
+        body_rows = [r for r in tr_list if r is not header_row]
         rows = []
-        for tr in tr_list[1:1001]:
+        total_cells = 0
+        non_null_cells = 0
+        for tr in body_rows[:1000]:
             cells = tr.find_all(["td", "th"])
             if not cells:
                 continue
             row = {}
             for i, col_name in enumerate(headers):
-                row[col_name] = cells[i].get_text(" ", strip=True) if i < len(cells) else None
+                val = cells[i].get_text(" ", strip=True)[:500] if i < len(cells) else None
+                val = val if val != "" else None
+                total_cells += 1
+                if val is not None:
+                    non_null_cells += 1
+                row[col_name] = val
             if any(v for v in row.values()):
                 rows.append(row)
+
+        if not rows:
+            continue
+        density = non_null_cells / max(1, total_cells)
+        if not has_th and density < 0.5:
+            continue
 
         if len(rows) > len(best_rows):
             best_rows = rows
     return best_rows
+
+
+def _extract_aria_grids(soup: BeautifulSoup) -> list[dict]:
+    """Extract ARIA-based tables/grids ([role=table], [role=grid]) common in modern web apps."""
+    best_rows: list[dict] = []
+    for grid in soup.select('[role="table"], [role="grid"]'):
+        row_els = grid.select('[role="row"]')
+        if len(row_els) < 2:
+            continue
+        hdr_cells = row_els[0].select('[role="columnheader"], [role="cell"], [role="gridcell"]')
+        if len(hdr_cells) < 2:
+            continue
+        headers = [_norm_key(c.get_text(" ", strip=True), idx) for idx, c in enumerate(hdr_cells)]
+        rows = []
+        for row_el in row_els[1:1001]:
+            cells = row_el.select('[role="cell"], [role="gridcell"]')
+            if not cells:
+                continue
+            rec = {col: (cells[i].get_text(" ", strip=True)[:500] if i < len(cells) else None) for i, col in enumerate(headers)}
+            if any(v for v in rec.values()):
+                rows.append(rec)
+        if len(rows) > len(best_rows):
+            best_rows = rows
+    return best_rows
+
+
+def _extract_dl_specs(soup: BeautifulSoup) -> list[dict]:
+    """Extract structured definition lists (<dl><dt><dd>) into key-value records."""
+    best_records: list[dict] = []
+    for dl in soup.find_all("dl"):
+        dts = dl.find_all("dt")
+        dds = dl.find_all("dd")
+        if len(dts) >= 3 and len(dds) >= 3:
+            recs = []
+            for dt, dd in zip(dts[:200], dds[:200]):
+                k = dt.get_text(" ", strip=True)[:120]
+                v = dd.get_text(" ", strip=True)[:500]
+                if k and v:
+                    recs.append({"field": k, "value": v})
+            if len(recs) > len(best_records):
+                best_records = recs
+    return best_records
 
 
 def _extract_json_ld(soup: BeautifulSoup) -> list[dict]:
@@ -293,12 +423,200 @@ def _extract_json_ld(soup: BeautifulSoup) -> list[dict]:
                         flat[k.lstrip("@")] = str(v)[:200]
                     elif isinstance(v, (str, int, float, bool)) or v is None:
                         flat[k] = v
-                if len(flat) >= 2:
+                    elif isinstance(v, list) and len(v) > 2 and all(isinstance(x, dict) for x in v):
+                        # Extract nested ItemList elements directly if present
+                        nested = [_flatten_dict(x) for x in v[:200]]
+                        if len(nested) > len(records):
+                            records = nested
+                if len(flat) >= 2 and not records:
                     records.append(flat)
     return records
 
 
-def _extract_with_selector_spec(soup: BeautifulSoup, spec: dict) -> list[dict]:
+def _prune_soup_copy(html_text: str) -> BeautifulSoup:
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "svg", "noscript", "nav", "footer", "aside", "template"]):
+        tag.decompose()
+    for tag in soup.select('[role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]'):
+        tag.decompose()
+    return soup
+
+
+_VALUE_TOKEN_RE = re.compile(r"([$€£₹]\s?\d[\d,\.]*|\b\d[\d,\.]*\s?(?:%|MB|GB|KB|ms|k|M|B)\b|\b20\d{2}[-/]\d{2}(?:[-/]\d{2})?\b)")
+
+
+def _extract_repeating_cards(pruned_soup: BeautifulSoup, base_url: str = "") -> list[dict]:
+    """
+    Crawl4AI-inspired repeating DOM card cluster detector:
+    Finds the richest repeating sibling group inside <main>/<body> and pulls
+    structured columns (title, metric/price, date, description, url).
+    Avoids menu/navbar-only link dumps.
+    """
+    root = pruned_soup.find("main") or pruned_soup.select_one('[role="main"]') or pruned_soup.body or pruned_soup
+    if root is None:
+        return []
+
+    best_score = 0.0
+    best_items: list[Any] = []
+
+    for parent in root.find_all(["div", "ul", "ol", "section", "tbody"], recursive=True):
+        groups: dict[tuple[str, tuple[str, ...]], list[Any]] = {}
+        for child in parent.find_all(recursive=False):
+            if child.name in ("script", "style", "header", "footer", "nav", "hr", "br"):
+                continue
+            cls = tuple(sorted((child.get("class") or [])[:2]))
+            groups.setdefault((child.name, cls), []).append(child)
+
+        for (_tag, _cls), siblings in groups.items():
+            if len(siblings) < 3 or len(siblings) > 400:
+                continue
+            non_empty = [s for s in siblings if len(s.get_text(" ", strip=True)) >= 20]
+            if len(non_empty) < 3:
+                continue
+
+            sample = non_empty[:8]
+            avg_text_len = sum(len(s.get_text(" ", strip=True)) for s in sample) / len(sample)
+            if avg_text_len < 22 or avg_text_len > 3000:
+                continue
+            has_headings = sum(1 for s in sample if s.find(["h1", "h2", "h3", "h4", "strong"]))
+            has_multi_blocks = sum(1 for s in sample if len(s.find_all(["p", "span", "div", "td", "time"])) >= 2)
+            # Penalize pure single-anchor menu lists
+            only_one_link = sum(
+                1 for s in sample
+                if s.find("a") and len(s.get_text(" ", strip=True)) <= len(s.find("a").get_text(" ", strip=True)) + 6
+            )
+            if only_one_link == len(sample) and has_headings == 0 and avg_text_len < 45:
+                continue
+
+            score = len(non_empty) * (1.0 + (has_headings / len(sample)) * 2.5 + (has_multi_blocks / len(sample)) * 1.5)
+            if score > best_score:
+                best_score = score
+                best_items = non_empty
+
+    if len(best_items) < 3:
+        return []
+
+    records: list[dict] = []
+    for card in best_items[:300]:
+        heading = card.find(["h1", "h2", "h3", "h4", "strong"])
+        link = card.find("a", href=True)
+        time_el = card.find("time")
+        paras = [p.get_text(" ", strip=True) for p in card.find_all(["p", "li"]) if len(p.get_text(" ", strip=True)) >= 10]
+        full_text = card.get_text(" | ", strip=True)
+
+        title = (
+            heading.get_text(" ", strip=True)
+            if heading
+            else (link.get_text(" ", strip=True) if link else full_text.split(" | ")[0])
+        )
+        if not title:
+            continue
+
+        rec: dict[str, Any] = {"title": title[:220]}
+        val_match = _VALUE_TOKEN_RE.search(full_text)
+        if val_match:
+            rec["value"] = val_match.group(0).strip()
+        if time_el:
+            rec["date"] = time_el.get_text(" ", strip=True)[:80]
+        desc = " ".join(p for p in paras if p != title)[:400]
+        if not desc:
+            remainder = full_text.replace(title, "", 1).strip(" |")
+            if remainder:
+                desc = remainder[:400]
+        if desc:
+            rec["details"] = desc
+        if link and not link["href"].startswith(("#", "javascript:")):
+            rec["url"] = urljoin(base_url, link["href"]) if base_url else link["href"][:500]
+        records.append(rec)
+    return records
+
+
+def _extract_trafilatura_structured(html_text: str, url: str = "") -> list[dict]:
+    """
+    Use open-source Trafilatura on ALREADY-FETCHED HTML (preserving SSRF/robots)
+    to extract clean article/documentation JSON sections and metadata.
+    """
+    try:
+        import trafilatura
+        raw_json = trafilatura.extract(
+            html_text,
+            url=url or None,
+            output_format="json",
+            include_tables=True,
+            with_metadata=True,
+            include_comments=False,
+            deduplicate=True,
+        )
+    except Exception as exc:
+        logger.debug("Trafilatura extraction skipped: %s", exc)
+        return []
+
+    if not raw_json:
+        return []
+    try:
+        doc = json.loads(raw_json)
+    except Exception:
+        return []
+
+    title = (doc.get("title") or "").strip()
+    author = (doc.get("author") or "").strip() or None
+    date = (doc.get("date") or "").strip() or None
+    body_text = (doc.get("raw_text") or doc.get("text") or "").strip()
+    if not body_text and not title:
+        return []
+
+    paragraphs = [p.strip() for p in re.split(r"\n+", body_text) if len(p.strip()) >= 25]
+    if len(paragraphs) >= 2:
+        records = []
+        for idx, para in enumerate(paragraphs[:120], 1):
+            if title and para == title and idx == 1:
+                continue
+            rec: dict[str, Any] = {
+                "section_index": idx,
+                "page_title": title[:200] if title else None,
+                "content": para[:900],
+            }
+            if idx == 1 and author:
+                rec["author"] = author[:120]
+            if idx == 1 and date:
+                rec["date"] = date[:60]
+            records.append(rec)
+        return records
+
+    return [{
+        "title": title[:220] if title else None,
+        "author": author,
+        "date": date,
+        "categories": doc.get("categories"),
+        "tags": doc.get("tags"),
+        "excerpt": (doc.get("excerpt") or "")[:400] or None,
+        "content": body_text[:1500] or None,
+        "source_url": url or doc.get("source"),
+    }]
+
+
+def _extract_main_sections(pruned_soup: BeautifulSoup) -> list[dict]:
+    """Extract heading + content blocks from <main> before resorting to raw links."""
+    root = pruned_soup.find("main") or pruned_soup.select_one('[role="main"]') or pruned_soup.body or pruned_soup
+    if root is None:
+        return []
+    records: list[dict] = []
+    current_heading = "Overview"
+    for el in root.find_all(["h1", "h2", "h3", "p", "li"]):
+        if el.name in ("h1", "h2", "h3"):
+            t = el.get_text(" ", strip=True)
+            if t:
+                current_heading = t[:160]
+            continue
+        txt = el.get_text(" ", strip=True)
+        if len(txt) >= 30:
+            records.append({"section": current_heading, "content": txt[:600]})
+        if len(records) >= 120:
+            break
+    return records
+
+
+def _extract_with_selector_spec(soup: BeautifulSoup, spec: dict, base_url: str = "") -> list[dict]:
     item_sel = (spec or {}).get("item_selector")
     fields = (spec or {}).get("fields") or {}
     if not item_sel or not isinstance(fields, dict):
@@ -313,50 +631,100 @@ def _extract_with_selector_spec(soup: BeautifulSoup, spec: dict) -> list[dict]:
             if target is None:
                 rec[col] = None
             elif col.endswith("_url") or col == "url" or col == "link":
-                rec[col] = target.get("href") or target.get_text(" ", strip=True)
+                raw_href = target.get("href") or target.get_text(" ", strip=True)
+                rec[col] = urljoin(base_url, raw_href) if base_url and raw_href else raw_href
             else:
-                rec[col] = target.get_text(" ", strip=True)
+                rec[col] = target.get_text(" ", strip=True)[:500]
         if any(v for v in rec.values()):
             records.append(rec)
     return records
 
 
-async def _infer_css_spec_via_ai(html_text: str, prompt: str) -> Optional[dict]:
+def _compact_dom_outline(pruned_soup: BeautifulSoup, limit: int = 8000) -> str:
+    """Produce a compact HTML outline stripped of style/class noise so AI sees data regions."""
+    root = pruned_soup.find("main") or pruned_soup.select_one('[role="main"]') or pruned_soup.body or pruned_soup
+    clone = BeautifulSoup(str(root), "html.parser")
+    for tag in clone.find_all(True):
+        keep = {}
+        if tag.get("id"):
+            keep["id"] = tag["id"]
+        if tag.get("class"):
+            keep["class"] = tag["class"][:2]
+        if tag.name == "a" and tag.get("href"):
+            keep["href"] = tag["href"][:80]
+        tag.attrs = keep
+    return str(clone)[:limit]
+
+
+def _compact_readable_text(html_text: str, limit: int = 10_000) -> str:
+    try:
+        import trafilatura
+        txt = trafilatura.extract(html_text, output_format="txt", include_tables=True, deduplicate=True)
+        if txt and len(txt.strip()) >= 80:
+            return txt.strip()[:limit]
+    except Exception:
+        pass
+    pruned = _prune_soup_copy(html_text)
+    root = pruned.find("main") or pruned.body or pruned
+    return root.get_text("\n", strip=True)[:limit]
+
+
+async def _run_ai_extractor_llm(compact_text: str, dom_outline: str, prompt: str) -> Optional[dict]:
+    """Run server-side AI extraction (either selector spec or direct structured JSON array)."""
     if not ai_router.is_configured():
         return None
-    soup = BeautifulSoup(html_text[:80_000], "html.parser")
-    for tag in soup(["script", "style", "svg", "noscript"]):
-        tag.decompose()
-    outline = str(soup.body or soup)[:6000]
     messages = [
         {
             "role": "system",
             "content": (
-                "Generate a compact JSON CSS extraction rule from trimmed public HTML. "
-                'Return ONLY JSON matching {"item_selector": "...", "fields": {"col_name": "css_selector"}}.'
+                "You turn public webpage content into clean structured JSON datasets.\n"
+                "Return ONLY valid JSON matching ONE of these two formats:\n"
+                '1) If extracting repeated items directly works best: {"mode":"records","records":[{...},{...}]}\n'
+                '2) If a CSS selector extracts many uniform rows cleanly: {"mode":"selector","item_selector":"...","fields":{"col":"css_sel"}}\n'
+                "Keep keys snake_case, values flat (string/number/bool/null), no markdown fences."
             ),
         },
         {
             "role": "user",
-            "content": f"Goal: {prompt[:200]}\nHTML outline:\n{outline}",
+            "content": (
+                f"Extraction goal: {prompt[:240]}\n\n"
+                f"Page readable content:\n{compact_text[:6500]}\n\n"
+                f"Trimmed DOM outline:\n{dom_outline[:4500]}"
+            ),
         },
     ]
     try:
-        raw = await ai_router.achat(messages, temperature=0.1, max_tokens=500)
+        raw = await ai_router.achat(messages, temperature=0.1, max_tokens=1600)
         stripped = raw.strip()
         if stripped.startswith("```"):
             lines = stripped.splitlines()
             stripped = "\n".join(lines[1:-1]).strip()
         parsed = json.loads(stripped)
-        if isinstance(parsed, dict) and parsed.get("item_selector") and isinstance(parsed.get("fields"), dict):
+        if isinstance(parsed, dict):
             return parsed
+        if isinstance(parsed, list):
+            return {"mode": "records", "records": parsed}
     except Exception as exc:
-        logger.warning("AI selector generation fallback: %s", exc)
+        logger.warning("AI extractor inference fallback: %s", exc)
     return None
 
 
-def _extract_semantic_fallback(soup: BeautifulSoup) -> list[dict]:
-    """Extract repeating articles/cards or links when page contains no table."""
+async def _infer_css_spec_via_ai(html_text: str, prompt: str) -> Optional[dict]:
+    pruned = _prune_soup_copy(html_text[:120_000])
+    outline = _compact_dom_outline(pruned)
+    compact_text = _compact_readable_text(html_text[:120_000])
+
+    result = None
+    if ai_router.is_configured():
+        result = await _run_ai_extractor_llm(compact_text, outline, prompt)
+    elif settings.DESKTOP_MODE:
+        from desktop_bridge import proxy_extractor_ai
+        result = await proxy_extractor_ai(compact_text, outline, prompt)
+    return result
+
+
+def _extract_semantic_fallback(soup: BeautifulSoup, base_url: str = "") -> list[dict]:
+    """Extract repeating articles/cards when structured extractors find none."""
     records = []
     articles = soup.find_all("article")
     if articles:
@@ -368,20 +736,20 @@ def _extract_semantic_fallback(soup: BeautifulSoup) -> list[dict]:
                 {
                     "index": idx,
                     "title": heading.get_text(" ", strip=True) if heading else text[:80],
-                    "url": link["href"] if link else None,
-                    "summary": text[:300],
+                    "url": urljoin(base_url, link["href"]) if (base_url and link) else (link["href"] if link else None),
+                    "summary": text[:350],
                 }
             )
         return records
 
-    # Fallback: structured list links with non-trivial labels
     seen = set()
     for a in soup.find_all("a", href=True):
         label = a.get_text(" ", strip=True)
         href = a["href"]
         if len(label) >= 6 and href not in seen and not href.startswith(("#", "javascript:")):
             seen.add(href)
-            records.append({"title": label[:180], "url": href[:500]})
+            full_href = urljoin(base_url, href) if base_url else href
+            records.append({"title": label[:180], "url": full_href[:500]})
         if len(records) >= 200:
             break
     return records
@@ -412,7 +780,6 @@ def _render_dynamic_dom(url: str) -> str:
     Desktop-only headless DOM renderer using the user's local browser RAM.
     Respects SSRF checks and robots.txt (validated prior to call) and refuses challenge pages.
     """
-    # 1. Try Playwright if installed locally
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
@@ -428,7 +795,6 @@ def _render_dynamic_dom(url: str) -> str:
     except Exception as exc:
         logger.warning("Playwright dynamic render fallback to local browser CLI: %s", exc)
 
-    # 2. Fall back cleanly to system Edge / Chrome headless dump-dom (zero binary bloat)
     browser_exe = _find_local_browser()
     if not browser_exe:
         raise ExtractionBlockedError(
@@ -442,18 +808,90 @@ def _render_dynamic_dom(url: str) -> str:
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
-        "--virtual-time-budget=3500",
+        "--virtual-time-budget=6000",
         "--dump-dom",
         url,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, encoding="utf-8", errors="replace")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=24, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Local dynamic page render timed out.")
 
     if proc.returncode != 0 or not proc.stdout.strip():
         raise HTTPException(status_code=422, detail="Could not render dynamic page locally.")
     return proc.stdout[: settings.EXTRACTOR_MAX_BYTES]
+
+
+def _extract_structured_from_html(
+    text: str,
+    url: str,
+    extract_mode: str,
+) -> tuple[list[dict], str]:
+    """Deterministic multi-stage extraction without AI (embedded JSON -> tables -> grids -> cards -> Trafilatura -> links)."""
+    soup = BeautifulSoup(text, "html.parser")
+    used_mode = extract_mode
+    records: list[dict] = []
+
+    if extract_mode in ("auto", "json", "desktop_dynamic"):
+        records = _extract_embedded_json(soup)
+        if records:
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "embedded_json"
+
+    if not records and extract_mode in ("auto", "table", "desktop_dynamic"):
+        records = _extract_html_tables(soup)
+        if records:
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "table"
+
+    if not records and extract_mode in ("auto", "table", "desktop_dynamic"):
+        records = _extract_aria_grids(soup)
+        if records:
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "table"
+
+    if not records and extract_mode == "json_ld":
+        records = _extract_json_ld(soup)
+        if records:
+            used_mode = "json_ld"
+
+    if not records and extract_mode in ("auto", "desktop_dynamic"):
+        # Use rich JSON-LD only when it has multiple records (avoid 1-row SEO WebSite stubs overriding real page data)
+        jld = _extract_json_ld(soup)
+        if len(jld) >= 2:
+            records = jld
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "json_ld"
+
+    if not records and extract_mode in ("auto", "desktop_dynamic"):
+        pruned = _prune_soup_copy(text)
+        records = _extract_repeating_cards(pruned, base_url=url)
+        if records:
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "cards"
+
+        if not records:
+            records = _extract_dl_specs(pruned)
+            if records:
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "specs"
+
+        if not records:
+            records = _extract_trafilatura_structured(text, url=url)
+            if records:
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "article_json"
+
+        if not records:
+            records = _extract_main_sections(pruned)
+            if records:
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "sections"
+
+        if not records:
+            jld = _extract_json_ld(soup)
+            if jld:
+                records = jld
+                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "json_ld"
+
+    if not records and extract_mode in ("auto", "desktop_dynamic"):
+        records = _extract_semantic_fallback(soup, base_url=url)
+        if records:
+            used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "semantic_links"
+
+    return records, used_mode
 
 
 async def extract_from_url(
@@ -463,6 +901,7 @@ async def extract_from_url(
     selector_spec: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Safely fetch URL and extract structured records + inferred schema."""
+    escalated_dynamic = False
     if extract_mode == "desktop_dynamic":
         if not settings.DESKTOP_MODE:
             raise HTTPException(
@@ -509,37 +948,51 @@ async def extract_from_url(
     if not records:
         soup = BeautifulSoup(text, "html.parser")
         if resolved_spec:
-            records = _extract_with_selector_spec(soup, resolved_spec)
+            records = _extract_with_selector_spec(soup, resolved_spec, base_url=url)
             if records:
                 used_mode = "css_ai"
-        elif prompt and extract_mode in ("auto", "css_ai"):
+        elif prompt and extract_mode in ("auto", "css_ai", "desktop_dynamic"):
             inferred = await _infer_css_spec_via_ai(text, prompt)
-            if inferred:
-                records = _extract_with_selector_spec(soup, inferred)
-                if records:
-                    used_mode = "css_ai"
-                    resolved_spec = inferred
+            if isinstance(inferred, dict):
+                if inferred.get("mode") == "records" and isinstance(inferred.get("records"), list):
+                    records = [_flatten_dict(r) for r in inferred["records"][:500] if isinstance(r, dict) and r]
+                    if records:
+                        used_mode = "css_ai"
+                elif inferred.get("item_selector") and isinstance(inferred.get("fields"), dict):
+                    records = _extract_with_selector_spec(soup, inferred, base_url=url)
+                    if records:
+                        used_mode = "css_ai"
+                        resolved_spec = inferred
 
-        if not records and extract_mode in ("auto", "table", "desktop_dynamic"):
-            records = _extract_html_tables(soup)
-            if records:
-                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "table"
+        if not records:
+            records, used_mode = _extract_structured_from_html(text, url, extract_mode)
 
-        if not records and extract_mode in ("auto", "json_ld", "desktop_dynamic"):
-            records = _extract_json_ld(soup)
-            if records:
-                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "json_ld"
-
-        if not records and extract_mode in ("auto", "desktop_dynamic"):
-            records = _extract_semantic_fallback(soup)
-            if records:
-                used_mode = "desktop_dynamic" if extract_mode == "desktop_dynamic" else "semantic"
+        # Desktop Auto-Escalation: if static Auto Detect only got thin link chrome / SPA shell, render locally with Edge RAM
+        looks_like_spa_or_thin_links = (
+            extract_mode == "auto"
+            and settings.DESKTOP_MODE
+            and used_mode in ("semantic_links", "auto")
+            and len(records) < 40
+            and ("<script" in text.lower() or len(records) < 5)
+        )
+        if looks_like_spa_or_thin_links:
+            try:
+                dyn_text = _render_dynamic_dom(url)
+                dyn_lower = dyn_text[:8000].lower()
+                if not any(marker in dyn_lower for marker in _CHALLENGE_MARKERS):
+                    dyn_records, dyn_mode = _extract_structured_from_html(dyn_text, url, "auto")
+                    if dyn_records and (dyn_mode != "semantic_links" or len(dyn_records) > len(records)):
+                        records = dyn_records
+                        used_mode = f"desktop_dynamic:{dyn_mode}"
+                        escalated_dynamic = True
+            except Exception as exc:
+                logger.debug("Desktop auto dynamic escalation skipped (%s).", exc)
 
     cleaned = _clean_records(records)
     if not cleaned:
         raise HTTPException(
             status_code=422,
-            detail="No structured tables, feeds, or repeating items were detected on that public page.",
+            detail="No structured tables, cards, articles, or feeds were detected on that public page.",
         )
 
     schema_info = _detect_schema(cleaned)
@@ -547,6 +1000,7 @@ async def extract_from_url(
         "records": cleaned,
         "record_count": len(cleaned),
         "extract_mode": used_mode,
+        "escalated_dynamic": escalated_dynamic,
         "selector_spec": resolved_spec,
         "schema": schema_info,
     }
@@ -569,6 +1023,12 @@ class ExtractPublishRequest(ExtractPreviewRequest):
     slug: Optional[str] = Field(None, min_length=2, max_length=80)
 
 
+class AiAssistRequest(BaseModel):
+    compact_text: str = Field(..., min_length=20, max_length=12000)
+    dom_outline: str = Field("", max_length=10000)
+    prompt: str = Field(..., min_length=2, max_length=300)
+
+
 @router.get("/capabilities")
 def extractor_capabilities():
     """Report supported extraction modes (unlocks desktop_dynamic only inside PC App)."""
@@ -581,6 +1041,20 @@ def extractor_capabilities():
             "supported_modes": modes,
         }
     )
+
+
+@router.post("/ai-assist")
+@limiter.limit(settings.RATE_LIMIT_EXTRACTOR)
+async def extractor_ai_assist(
+    request: Request,
+    body: AiAssistRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Cloud AI schema/record inference endpoint used by OmniCore Desktop (keeps LLM keys off client PCs)."""
+    result = await _run_ai_extractor_llm(body.compact_text, body.dom_outline, body.prompt)
+    if not result:
+        raise HTTPException(status_code=503, detail="AI extractor is not configured on this server.")
+    return success_response(data=result)
 
 
 @router.post("/preview")
@@ -602,10 +1076,11 @@ async def preview_url_extraction(
         data={
             "source_url": body.url,
             "extract_mode": extracted["extract_mode"],
+            "escalated_dynamic": extracted["escalated_dynamic"],
             "selector_spec": extracted["selector_spec"],
             "record_count": extracted["record_count"],
             "schema": extracted["schema"],
-            "sample_records": extracted["records"][:20],
+            "sample_records": extracted["records"][:100],
         },
         message="Preview extracted from public page surface.",
         execution_time_ms=t.elapsed_ms,
@@ -785,6 +1260,44 @@ def get_my_dataset_data(
         page=page,
         message=f"Data from custom API '{ds.name}'",
         execution_time_ms=t.elapsed_ms,
+    )
+
+
+@router.get("/{slug}/export")
+@limiter.limit(settings.RATE_LIMIT_API)
+def export_my_dataset(
+    request: Request,
+    slug: str,
+    format: str = Query("json", pattern="^(json|csv)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Download the full extracted snapshot as .json or .csv cleanly."""
+    ds = db.query(CustomDataset).filter_by(user_id=current_user.id, slug=slug, is_active=True).first()
+    if not ds:
+        raise HTTPException(status_code=404, detail="Custom dataset not found.")
+    local_path = storage_manager.download_dataset(
+        f"custom_{current_user.id}",
+        ds.slug,
+        version="latest",
+        expected_hash=ds.integrity_hash,
+    )
+    if not local_path:
+        raise HTTPException(status_code=503, detail="Custom dataset unavailable from storage.")
+    df = pd.read_parquet(local_path)
+    if format == "csv":
+        buf = io.StringIO()
+        df.to_csv(buf, index=False, quoting=csv.QUOTE_MINIMAL)
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{ds.slug}.csv"'},
+        )
+    payload = df.to_json(orient="records", date_format="iso", indent=2)
+    return Response(
+        content=payload,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{ds.slug}.json"'},
     )
 
 

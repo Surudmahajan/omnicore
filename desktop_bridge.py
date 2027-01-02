@@ -262,6 +262,37 @@ async def proxy_buildpilot(prompt_input: str) -> Optional[dict]:
     return None
 
 
+async def proxy_extractor_ai(
+    compact_text: str,
+    dom_outline: str,
+    prompt: str,
+) -> Optional[dict]:
+    """
+    Delegate AI URL-to-JSON schema/selector inference to the user's authenticated
+    OmniCore Cloud session so Desktop keeps zero LLM API keys locally.
+    """
+    if not is_cloud_connected():
+        return None
+    try:
+        resp = await cloud_request(
+            "POST",
+            "/api/v1/my-datasets/ai-assist",
+            json_body={
+                "compact_text": compact_text[:10_000],
+                "dom_outline": dom_outline[:8_000],
+                "prompt": prompt[:300],
+            },
+            timeout_s=28.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json().get("data")
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:
+        logger.info("Cloud extractor AI delegation skipped (%s).", exc)
+    return None
+
+
 def download_cloud_dataset_bundle(
     slug: str,
     version: str = "latest",

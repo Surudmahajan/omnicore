@@ -81,10 +81,10 @@ def _detect_schema(records: list[dict]) -> dict:
         # Pick most specific single type
         if len(types) == 1:
             inferred = list(types)[0]
-        elif "string" in types:
+        elif "string" in types or not types:
             inferred = "string"
         else:
-            inferred = list(types)[0]
+            inferred = sorted(types)[0]
 
         null_pct = round(field_nulls.get(name, 0) / len(sample) * 100, 1)
         fields.append({

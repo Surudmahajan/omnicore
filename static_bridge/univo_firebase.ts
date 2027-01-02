@@ -17,6 +17,166 @@ let cachedConfig: FirebaseWebConfig | null = null;
 let cachedDesktopMode: boolean | null = null;
 let desktopPollTimer: number | null = null;
 
+interface ExtractorPreviewCache {
+  source_url?: string;
+  extract_mode?: string;
+  record_count?: number;
+  sample_records?: Record<string, unknown>[];
+}
+
+let lastExtractorPreview: ExtractorPreviewCache | null = null;
+let fetchPatched = false;
+
+function triggerTextDownload(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function recordsToCsv(rows: Record<string, unknown>[]): string {
+  if (!rows.length) return "";
+  const headers: string[] = [];
+  for (const r of rows) {
+    for (const k of Object.keys(r)) {
+      if (!headers.includes(k)) headers.push(k);
+    }
+  }
+  const esc = (v: unknown): string => {
+    const s = v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [headers.map(esc).join(","), ...rows.map((r) => headers.map((h) => esc(r[h])).join(","))].join("\r\n");
+}
+
+function installPreviewFetchTap(): void {
+  if (fetchPatched || typeof window.fetch !== "function") return;
+  fetchPatched = true;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const res = await origFetch(input, init);
+    try {
+      const reqUrl = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (reqUrl.includes("/my-datasets/preview") && res.ok) {
+        const cloned = res.clone();
+        const body = (await cloned.json()) as { data?: ExtractorPreviewCache };
+        if (body?.data && Array.isArray(body.data.sample_records)) {
+          lastExtractorPreview = body.data;
+        }
+      }
+    } catch {
+      // ignore tap parse errors
+    }
+    return res;
+  };
+}
+
+function makeExtractorBtn(label: string, onClick: () => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  b.style.cssText =
+    "display:inline-flex;align-items:center;gap:4px;border-radius:6px;border:1px solid #34322C;background:#141412;padding:4px 10px;font-size:12px;color:#D8C49A;cursor:pointer;transition:border-color .15s;";
+  b.onmouseenter = () => {
+    b.style.borderColor = "rgba(198,170,117,0.65)";
+  };
+  b.onmouseleave = () => {
+    b.style.borderColor = "#34322C";
+  };
+  b.onclick = onClick;
+  return b;
+}
+
+async function downloadPublishedExport(slug: string, fmt: "json" | "csv"): Promise<void> {
+  const tok = localStorage.getItem(TOKEN_KEY) || "";
+  const res = await fetch(`/api/v1/my-datasets/${encodeURIComponent(slug)}/export?format=${fmt}`, {
+    headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+    credentials: "include",
+  });
+  if (!res.ok) return;
+  const text = await res.text();
+  triggerTextDownload(`${slug}.${fmt}`, text, fmt === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8");
+}
+
+function enhanceExtractorUi(): void {
+  const h = window.location.hash || "";
+  if (!h.includes("/extractor")) return;
+
+  // 1) Add Download JSON & Download CSV buttons into "Extracted JSON Preview" header bar
+  const spans = Array.from(document.querySelectorAll<HTMLElement>("span"));
+  const titleSpan = spans.find((s) => s.textContent?.trim() === "Extracted JSON Preview");
+  if (titleSpan) {
+    const headerBar = titleSpan.parentElement?.parentElement;
+    if (headerBar && !headerBar.querySelector("[data-oc-json-dl]")) {
+      const actions = document.createElement("div");
+      actions.setAttribute("data-oc-json-dl", "1");
+      actions.style.cssText = "display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;";
+
+      const slugFromUrl = (): string => {
+        try {
+          const u = new URL(lastExtractorPreview?.source_url || "");
+          return (u.hostname.replace(/^www\./, "") + u.pathname).replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 48) || "extracted";
+        } catch {
+          return "extracted";
+        }
+      };
+
+      const dlJson = makeExtractorBtn("Download JSON", () => {
+        if (lastExtractorPreview?.sample_records?.length) {
+          triggerTextDownload(
+            `${slugFromUrl()}.json`,
+            JSON.stringify(lastExtractorPreview.sample_records, null, 2),
+            "application/json;charset=utf-8",
+          );
+          return;
+        }
+        const pre = headerBar.parentElement?.querySelector("pre code");
+        if (pre?.textContent) {
+          triggerTextDownload("omnicore-preview.json", pre.textContent, "application/json;charset=utf-8");
+        }
+      });
+
+      const dlCsv = makeExtractorBtn("Download CSV", () => {
+        if (lastExtractorPreview?.sample_records?.length) {
+          const csv = recordsToCsv(lastExtractorPreview.sample_records);
+          if (csv) triggerTextDownload(`${slugFromUrl()}.csv`, csv, "text/csv;charset=utf-8");
+        }
+      });
+
+      actions.appendChild(dlJson);
+      actions.appendChild(dlCsv);
+      const existingCopy = headerBar.querySelector("button");
+      if (existingCopy && existingCopy.parentElement === headerBar) {
+        headerBar.insertBefore(actions, existingCopy);
+      } else {
+        headerBar.appendChild(actions);
+      }
+    }
+  }
+
+  // 2) Add JSON / CSV export buttons next to Refresh/Delete on published custom APIs
+  const codes = Array.from(document.querySelectorAll<HTMLElement>("code"));
+  for (const codeEl of codes) {
+    const m = /\/my-datasets\/([a-z0-9-]+)\/data/i.exec(codeEl.textContent || "");
+    if (!m) continue;
+    const slug = m[1];
+    const row = codeEl.closest<HTMLElement>("div.flex.flex-wrap.items-center.justify-between");
+    if (!row || row.getAttribute("data-oc-export-added") === "1") continue;
+    const btnGroup = row.lastElementChild as HTMLElement | null;
+    if (!btnGroup) continue;
+    row.setAttribute("data-oc-export-added", "1");
+    const jsonBtn = makeExtractorBtn("JSON", () => void downloadPublishedExport(slug, "json"));
+    const csvBtn = makeExtractorBtn("CSV", () => void downloadPublishedExport(slug, "csv"));
+    btnGroup.prepend(csvBtn);
+    btnGroup.prepend(jsonBtn);
+  }
+}
+
 async function getConfig(): Promise<FirebaseWebConfig> {
   if (cachedConfig) return cachedConfig;
   try {
@@ -216,13 +376,19 @@ async function handleIncomingUnivoSso(): Promise<void> {
   }
 }
 
+installPreviewFetchTap();
 void handleIncomingUnivoSso().then(() => {
   replaceAuthCardWithUnivoPortal();
+  enhanceExtractorUi();
   const root = document.getElementById("root") || document.body;
-  const obs = new MutationObserver(() => replaceAuthCardWithUnivoPortal());
+  const obs = new MutationObserver(() => {
+    replaceAuthCardWithUnivoPortal();
+    enhanceExtractorUi();
+  });
   obs.observe(root, { childList: true, subtree: true });
   window.addEventListener("hashchange", () => {
     void handleIncomingUnivoSso();
     setTimeout(replaceAuthCardWithUnivoPortal, 50);
+    setTimeout(enhanceExtractorUi, 80);
   });
 });
