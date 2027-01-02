@@ -126,7 +126,57 @@ def _configure_frozen_streams(app_dir: Path) -> None:
     )
 
 
+def _set_windows_app_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Univo.OmniCore.Desktop.1")
+    except Exception:
+        pass
+
+
+def _resolve_icon_path() -> Path | None:
+    candidates = [
+        Path("desktop/omnicore.ico"),
+        Path(sys.executable).resolve().parent / "_internal" / "desktop" / "omnicore.ico",
+        Path(sys.executable).resolve().parent / "desktop" / "omnicore.ico",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p.resolve()
+    return None
+
+
+def _apply_win32_window_icon(icon_path: Path | None) -> None:
+    """Explicitly apply WM_SETICON on Windows so taskbar & Alt-Tab always display omnicore.ico."""
+    if sys.platform != "win32" or not icon_path or not icon_path.exists():
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        hicon_big = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        hicon_small = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        for _ in range(25):
+            hwnd = user32.FindWindowW(None, "OmniCore — Developer Data Infrastructure")
+            if hwnd:
+                if hicon_big:
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+                if hicon_small:
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+                return
+            time.sleep(0.2)
+    except Exception:
+        pass
+
+
 def main() -> None:
+    _set_windows_app_id()
     # When frozen with PyInstaller, ensure working directory resolves to bundle dir
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         bundle_dir = Path(sys._MEIPASS)
@@ -160,7 +210,7 @@ def main() -> None:
         try:
             import webview
 
-            icon_candidate = Path("desktop/omnicore.ico")
+            icon_candidate = _resolve_icon_path()
             kwargs = {
                 "title": "OmniCore — Developer Data Infrastructure",
                 "url": base_url,
@@ -169,7 +219,11 @@ def main() -> None:
                 "min_size": (960, 640),
             }
             webview.create_window(**kwargs)
-            webview.start(icon=str(icon_candidate) if icon_candidate.exists() else None)
+            if icon_candidate:
+                threading.Thread(
+                    target=_apply_win32_window_icon, args=(icon_candidate,), daemon=True
+                ).start()
+            webview.start(icon=str(icon_candidate) if icon_candidate else None)
         except Exception as exc:
             logger.warning("pywebview unavailable (%s); falling back to browser --app window.", exc)
             _open_fallback_app_window(base_url)

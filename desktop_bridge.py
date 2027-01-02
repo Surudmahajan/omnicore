@@ -15,6 +15,7 @@ import secrets
 import time
 from typing import Any, Optional
 from urllib.parse import quote
+import webbrowser
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse
@@ -534,6 +535,7 @@ def desktop_update_check():
 
 
 _DESKTOP_OAUTH_STATES: dict[str, float] = {}
+_DESKTOP_AUTH_RESULTS: dict[str, dict[str, Any]] = {}
 
 
 def _issue_desktop_state() -> str:
@@ -541,6 +543,9 @@ def _issue_desktop_state() -> str:
     for k, exp in list(_DESKTOP_OAUTH_STATES.items()):
         if exp < now:
             _DESKTOP_OAUTH_STATES.pop(k, None)
+    for k, entry in list(_DESKTOP_AUTH_RESULTS.items()):
+        if float(entry.get("expires_at") or 0) < now:
+            _DESKTOP_AUTH_RESULTS.pop(k, None)
     if len(_DESKTOP_OAUTH_STATES) >= 64:
         _DESKTOP_OAUTH_STATES.pop(next(iter(_DESKTOP_OAUTH_STATES)), None)
     state = secrets.token_urlsafe(24)
@@ -553,21 +558,88 @@ def _consume_desktop_state(state: str) -> bool:
     return exp is not None and exp >= time.time()
 
 
+def _issue_local_desktop_tokens(db: Session, local_user: Any) -> tuple[str, str, dict[str, Any]]:
+    """Mint a local Desktop JWT + opaque RefreshToken row for the local SQLite mirror user."""
+    from datetime import timedelta
+    import uuid
+    from auth import _hash_token, create_access_token, create_opaque_refresh_token
+    from models import RefreshToken
+    from utils import utcnow
+
+    refresh_raw = create_opaque_refresh_token()
+    rt = RefreshToken(
+        user_id=local_user.id,
+        family_id=str(uuid.uuid4()),
+        token_hash=_hash_token(refresh_raw),
+        expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(rt)
+    db.commit()
+    db.refresh(local_user)
+    access_token = create_access_token(local_user)
+    user_payload = {
+        "id": local_user.id,
+        "email": local_user.email,
+        "username": local_user.username,
+        "role": local_user.role,
+        "plan_tier": local_user.plan_tier,
+        "is_test_user": bool(getattr(local_user, "is_test_user", False)),
+    }
+    return access_token, refresh_raw, user_payload
+
+
 @router.get("/firebase-start")
-def desktop_firebase_start(request: Request):
+def desktop_firebase_start(request: Request, open: int = 0):
     """Create a short-lived CSRF state and return Univo browser sign-in URL for Desktop loopback."""
     _require_desktop_mode()
     state = _issue_desktop_state()
     base = str(request.base_url).rstrip("/")
     callback_url = f"{base}/api/v1/desktop/firebase-callback"
-    univo_base = (settings.UNIVO_APP_URL or "http://localhost:5173").rstrip("/")
+    univo_base = (settings.UNIVO_APP_URL or "https://univosystems.vercel.app").rstrip("/")
     authorize_url = (
         f"{univo_base}/#/desktop-auth"
         f"?app=omnicore&callback={quote(callback_url, safe='')}&state={quote(state, safe='')}"
     )
+    opened_browser = False
+    if open == 1:
+        try:
+            opened_browser = bool(webbrowser.open(authorize_url, new=2))
+        except Exception as exc:
+            logger.warning("Failed to open default browser automatically: %s", exc)
+            opened_browser = False
     return success_response(
-        data={"state": state, "callback_url": callback_url, "authorize_url": authorize_url}
+        data={
+            "state": state,
+            "callback_url": callback_url,
+            "authorize_url": authorize_url,
+            "opened_browser": opened_browser,
+        }
     )
+
+
+@router.get("/firebase-poll")
+def desktop_firebase_poll(state: str = ""):
+    """One-time state-bound poll endpoint returning local desktop tokens after browser callback completes."""
+    _require_desktop_mode()
+    clean_state = (state or "").strip()
+    if not clean_state:
+        return success_response(data={"status": "pending"})
+
+    entry = _DESKTOP_AUTH_RESULTS.get(clean_state)
+    if entry and float(entry.get("expires_at") or 0) >= time.time():
+        _DESKTOP_AUTH_RESULTS.pop(clean_state, None)
+        return success_response(
+            data={
+                "status": "completed",
+                "access_token": entry["access_token"],
+                "refresh_token": entry["refresh_token"],
+                "user": entry["user"],
+                "cloud_connected": bool(entry.get("cloud_connected")),
+            }
+        )
+    if entry:
+        _DESKTOP_AUTH_RESULTS.pop(clean_state, None)
+    return success_response(data={"status": "pending"})
 
 
 @router.post("/firebase-callback")
@@ -578,43 +650,52 @@ def desktop_firebase_callback(
 ):
     """
     Browser loopback callback from Univo `/#/desktop-auth`.
-    Validates one-time CSRF state, verifies Firebase token via OmniCore Cloud (or Firebase),
-    persists local cloud_session.json, and mirrors the account to local SQLite.
+    Validates one-time CSRF state, verifies Firebase token via OmniCore Cloud (or Firebase JWKS),
+    persists local cloud_session.json, mirrors the account to local SQLite, and stages a
+    one-time local JWT pair so OmniCore Desktop transitions straight into the authenticated dashboard.
     """
     remote = _require_desktop_mode()
-    if not _consume_desktop_state(state):
+    clean_state = (state or "").strip()
+    if not _consume_desktop_state(clean_state):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or expired desktop auth state.")
 
     cloud_data = None
     if remote:
-        cloud_data = try_cloud_auth("firebase", {"id_token": id_token})
+        # Render free tier cold-boot can take up to ~20s; fall back locally if offline/asleep.
+        cloud_data = try_cloud_auth("firebase", {"id_token": id_token}, timeout_s=22.0)
 
     if cloud_data is not None:
         c_user = cloud_data.get("user") or {}
-        sync_cloud_user_to_local_db(
+        local_user = sync_cloud_user_to_local_db(
             db,
             email=c_user.get("email", ""),
             username=c_user.get("username", "univo_user"),
             cloud_user=c_user,
         )
+        local_access, local_refresh, local_user_payload = _issue_local_desktop_tokens(db, local_user)
+        cloud_connected = True
     else:
         from firebase_auth import upsert_firebase_user, verify_firebase_token
         identity = verify_firebase_token(id_token)
         local_user, _, _, _ = upsert_firebase_user(db, identity)
         db.commit()
         db.refresh(local_user)
+        local_access, local_refresh, local_user_payload = _issue_local_desktop_tokens(db, local_user)
         save_cloud_session(
             {
                 "remote_url": remote or "local",
-                "user": {
-                    "id": local_user.id,
-                    "email": local_user.email,
-                    "username": local_user.username,
-                    "role": local_user.role,
-                    "plan_tier": local_user.plan_tier,
-                },
+                "user": local_user_payload,
             }
         )
+        cloud_connected = False
+
+    _DESKTOP_AUTH_RESULTS[clean_state] = {
+        "access_token": local_access,
+        "refresh_token": local_refresh,
+        "user": local_user_payload,
+        "cloud_connected": cloud_connected,
+        "expires_at": time.time() + 300.0,
+    }
 
     return HTMLResponse(
         content=(

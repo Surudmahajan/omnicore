@@ -138,6 +138,17 @@ def test_desktop_firebase_loopback_enforces_state_and_syncs_user(client):
             ok_cb = client.post("/api/v1/desktop/firebase-callback", data={"id_token": "t" * 32, "state": state})
         assert ok_cb.status_code == 200
         assert "OmniCore Desktop Connected" in ok_cb.text
+        poll = client.get("/api/v1/desktop/firebase-poll", params={"state": state})
+        assert poll.status_code == 200
+        pdata = poll.json()["data"]
+        assert pdata["status"] == "completed"
+        assert pdata["access_token"]
+        assert pdata["user"]["email"] == "deskfb@example.com"
+        me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {pdata['access_token']}"})
+        assert me.status_code == 200
+        # One-time poll consumption
+        poll2 = client.get("/api/v1/desktop/firebase-poll", params={"state": state})
+        assert poll2.json()["data"]["status"] == "pending"
         with db_session() as db:
             u = db.query(User).filter_by(email="deskfb@example.com").first()
             assert u is not None

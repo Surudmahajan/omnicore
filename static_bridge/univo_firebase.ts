@@ -88,27 +88,43 @@ async function startUnivoAuthFlow(box: HTMLElement, btn: HTMLButtonElement): Pro
   btn.style.opacity = "0.75";
   try {
     if (await isDesktopMode()) {
-      const startRes = await fetch("/api/v1/desktop/firebase-start");
-      const startBody = (await startRes.json()) as { data?: { authorize_url?: string } };
+      const startRes = await fetch("/api/v1/desktop/firebase-start?open=1", { cache: "no-store" });
+      const startBody = (await startRes.json()) as {
+        data?: { state?: string; authorize_url?: string; opened_browser?: boolean };
+      };
       const authUrl = startBody.data?.authorize_url;
-      if (!authUrl) throw new Error("Unable to initiate Univo browser sign-in.");
-      window.open(authUrl, "_blank", "noopener,noreferrer");
-      showStatus(box, "Opened Univo in your browser. Sign in there to connect OmniCore Desktop automatically…");
+      const authState = startBody.data?.state;
+      if (!authUrl || !authState) throw new Error("Unable to initiate Univo browser sign-in.");
+      if (!startBody.data?.opened_browser) {
+        window.open(authUrl, "_blank", "noopener,noreferrer");
+      }
+      showStatus(box, "Opened Univo in your browser. Complete sign-in there to connect OmniCore Desktop automatically…");
       stopDesktopPolling();
       desktopPollTimer = window.setInterval(async () => {
         try {
-          const r = await fetch("/api/v1/desktop/cloud/status", { cache: "no-store" });
-          const j = (await r.json()) as { data?: { cloud_connected?: boolean; cloud_user?: Record<string, unknown> } };
-          if (j.data?.cloud_connected && j.data.cloud_user) {
+          const r = await fetch(`/api/v1/desktop/firebase-poll?state=${encodeURIComponent(authState)}`, {
+            cache: "no-store",
+          });
+          const j = (await r.json()) as {
+            data?: {
+              status?: string;
+              access_token?: string;
+              refresh_token?: string;
+              user?: Record<string, unknown>;
+            };
+          };
+          if (j.data?.status === "completed" && j.data.access_token && j.data.user) {
             stopDesktopPolling();
-            localStorage.setItem(USER_KEY, JSON.stringify(j.data.cloud_user));
+            localStorage.setItem(TOKEN_KEY, j.data.access_token);
+            if (j.data.refresh_token) localStorage.setItem(REFRESH_KEY, j.data.refresh_token);
+            localStorage.setItem(USER_KEY, JSON.stringify(j.data.user));
             window.location.hash = "#/dashboard";
             window.location.reload();
           }
         } catch {
           // ignore poll failure
         }
-      }, 1800);
+      }, 1200);
       return;
     }
 
